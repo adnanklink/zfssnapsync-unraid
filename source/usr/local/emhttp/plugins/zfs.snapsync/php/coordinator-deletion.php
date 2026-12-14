@@ -15,6 +15,7 @@ final class ZfsasCoordinatorDeletion
         $this->journal = $journal; $this->root = $root;
         // Preserve the old display before replacing it with a projection. It is
         // evidence for review, never authority to recreate deletion work.
+        zfsas_private_directory(zfsas_ops_root_dir());
         $oldState = zfsas_ops_delete_queue_state_path();
         if (is_file($oldState)) {
             $text = (string) file_get_contents($oldState);
@@ -24,19 +25,21 @@ final class ZfsasCoordinatorDeletion
         }
         foreach ($journal->state['tasks'] as $id => $task) {
             if ($task['kind'] === 'delete' && isset($task['parameters']['deleteJob'])) { $this->changed($id); }
-            if (($task['parameters']['batch']['action'] ?? '') === 'delete') { $this->batchProjections[$id] = true; }
+            // A crash can follow the journal commit and precede the manifest
+            // rename for any batch action, including holds and snapshots.
+            if ($task['kind'] === 'batch') { $this->batchProjections[$id] = true; }
         }
     }
 
     private static function publish(string $path, string $text): void
     {
-        if (!is_dir(dirname($path)) && !mkdir(dirname($path), 0770, true)) { throw new RuntimeException('Cannot create deletion runtime storage.'); }
+        zfsas_private_directory(dirname($path));
         if (is_file($path) && file_get_contents($path) === $text) { return; }
         $tmp = tempnam(dirname($path), '.delete-');
         if (!$tmp) { throw new RuntimeException('Cannot stage deletion projection.'); }
         try {
             if (file_put_contents($tmp, $text) !== strlen($text)) { throw new RuntimeException('Cannot write deletion projection.'); }
-            chmod($tmp, 0660); zfsas_ops_apply_owner($tmp);
+            zfsas_trusted_file($tmp);
             if (!rename($tmp, $path)) { throw new RuntimeException('Cannot publish deletion projection.'); }
         } finally { if (is_file($tmp)) { unlink($tmp); } }
     }
@@ -62,7 +65,10 @@ final class ZfsasCoordinatorDeletion
             $this->quarantine($line); return null;
         }
         if (!str_starts_with($job['JOB_ID'],'sm-') && $job['SEND_SCHEDULE_JOB_ID']!=='') {
-            $config=zfsas_send_parse_config_file(zfsas_ops_plugin_config_dir().'/zfs_send.conf',zfsas_send_defaults());
+            try { $pair=zfsas_config_read_pair(zfsas_ops_plugin_config_dir(),true); }
+            catch (RuntimeException|JsonException $error) { $pair=null; }
+            if (!$pair) { $this->quarantine($line); return null; }
+            $config=$pair['send'];
             foreach (zfsas_send_parse_jobs($config['SEND_JOBS'] ?? '') as $schedule) {
                 if ($schedule['id']===$job['SEND_SCHEDULE_JOB_ID'] && in_array($schedule['transport'] ?? 'local',['local','ssh'],true)) {
                     // Old inbox entries carry no native run authority. Keep them
@@ -118,14 +124,15 @@ final class ZfsasCoordinatorDeletion
         if ($now >= $this->nextImport) { $more = $this->import(); $this->nextImport = $now + ($more ? .05 : 30); }
         if ($this->dirty) { $this->project(); }
         foreach (array_keys($this->batchProjections) as $id) { $this->projectBatch($id); }
-        return $this->nextImport;
+        return $this->batchProjections ? min($this->nextImport, $now + .25) : $this->nextImport;
     }
 
     private function import(): bool
     {
         $inbox = zfsas_ops_delete_queue_inbox_path();
         if (!is_dir(dirname($inbox))) { return false; }
-        $lock = fopen(zfsas_ops_delete_queue_inbox_lock_path(), 'c');
+        if (file_exists($inbox) || is_link($inbox)) zfsas_trusted_file($inbox);
+        $lock = zfsas_lock_file(zfsas_ops_delete_queue_inbox_lock_path());
         if (!$lock) { throw new RuntimeException('Cannot lock deletion submissions.'); }
         try {
             if (!flock($lock, LOCK_EX | LOCK_NB)) { return true; }
@@ -190,7 +197,7 @@ final class ZfsasCoordinatorDeletion
 
     public function projectBatch(string $id): void
     {
-        if (zfsas_coordinator_project_batch($this->journal, $id)) { unset($this->batchProjections[$id]); }
+        if (!isset($this->journal->state['tasks'][$id]) || zfsas_coordinator_project_batch($this->journal, $id)) { unset($this->batchProjections[$id]); }
         else { $this->batchProjections[$id] = true; }
     }
 
@@ -265,6 +272,7 @@ final class ZfsasCoordinatorDeletion
     public function changed(string $id): void
     {
         $task = $this->journal->state['tasks'][$id];
+        if ($task['kind'] === 'batch') { $this->projectBatch($id); return; }
         if ($task['kind'] !== 'delete' || !isset($task['parameters']['deleteJob'])) { return; }
         if (!empty($task['parameters']['sharedCleanup'])) {
             foreach ($task['parameters']['cleanupOwners'] as $ownerId=>$_) {

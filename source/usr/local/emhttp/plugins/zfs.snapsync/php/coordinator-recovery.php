@@ -28,6 +28,10 @@ function zfsas_recovery_begin(ZfsasCoordinatorState $j,array $request,array $con
         if(!empty($request['runId']))throw new InvalidArgumentException('Replication membership changed. Review recovery from the current configuration instead.');
         $origin=null; // A fresh configuration review must not adopt old membership.
     }
+    if ($origin && $job['transport']==='ssh' && ($old['receiverConfig'] ?? null)!==zfsas_receiver_connection_capture($config['send'])) {
+        if (!empty($request['runId'])) throw new InvalidArgumentException('Receiver connection changed. Review the current configuration independently.');
+        $origin=null;
+    }
     $members=[];
     if($origin)foreach($origin['tasks'] as $id){
         $task=$j->state['tasks'][$id];$p=$task['parameters'];
@@ -40,23 +44,24 @@ function zfsas_recovery_begin(ZfsasCoordinatorState $j,array $request,array $con
     }
     return $j->submit($command,['receiptData'=>$scope,'manual'=>true,'coordinationKey'=>$job['id'],'revision'=>$config['revision'],'tasks'=>['prepare'=>[
         'kind'=>'prepare','dataset'=>$job['source'],'parameters'=>['phase'=>'recovery_scan','nativePlan'=>true,'allowDynamicPlan'=>true,
-            'job'=>$job,'members'=>array_values($members),'originRunId'=>$origin['id'] ?? '', 'revision'=>$config['revision'],
+            'job'=>$job,'rateLimit'=>$config['send']['SEND_RATE_LIMIT'] ?? '0','members'=>array_values($members),'originRunId'=>$origin['id'] ?? '', 'revision'=>$config['revision'],
             'receiverConfig'=>$job['transport']==='ssh'?zfsas_receiver_connection_capture($config['send']):[]]]]],time());
 }
 function zfsas_recovery_status(ZfsasCoordinatorState $j,string $id,int $offset=0): array
 {
     $run=$j->state['runs'][$id] ?? null;$p=$j->state['tasks'][$id.':prepare']['parameters'] ?? [];
     if(!$run||($p['phase'] ?? '')!=='recovery_scan')throw new InvalidArgumentException('Recovery review is unavailable. Start a fresh review.');
-    $rows=[];$eligible=0;$blocked=0;
+    $offset=max(0,$offset);$rows=[];$eligible=0;$blocked=0;
     foreach($run['tasks'] as $taskId){
         $r=$j->state['tasks'][$taskId]['result']['review'] ?? null;
         if(!$r)continue;
         if($r['eligible'])$eligible++;else $blocked++;
+        if ($eligible+$blocked<=$offset || count($rows)>=50) continue;
         unset($r['request'],$r['inspection'],$r['receiverCapture']);$rows[]=$r;
     }
     $expires=$run['finishedAt']===null?null:$run['finishedAt']+300;
     return ['reviewId'=>$id,'state'=>$run['state'],'expiresAt'=>$expires,'expired'=>$expires!==null && time()>=$expires,
-        'eligible'=>$eligible,'blocked'=>$blocked,'rows'=>array_slice($rows,max(0,$offset),50),'nextOffset'=>$offset+50<count($rows)?$offset+50:null,
+        'eligible'=>$eligible,'blocked'=>$blocked,'rows'=>$rows,'nextOffset'=>$offset+50<$eligible+$blocked?$offset+50:null,
         'problem'=>zfsas_operation_problem(array_map(static fn($tid)=>$j->state['tasks'][$tid],$run['tasks'])),
         'message'=>'Only reviewed original snapshots will be sent. No fresh snapshots or additional cleanup are authorized.'];
 }
@@ -74,6 +79,7 @@ function zfsas_recovery_execute(ZfsasCoordinatorState $j,string $id,array $confi
         $r=$j->state['tasks'][$taskId]['result']['review'] ?? null;
         if(empty($r['eligible']))continue;
         $prefix='member-'.($index++).'-';
+        zfsas_replication_require_executable($r['inspection']);
         $plan=zfsas_replication_plan($r['request'],$r['inspection'],$config['revision'],$config['send']['SEND_RATE_LIMIT'] ?? '0',$r['receiverCapture'] ?? null);
         foreach($plan['tasks'] as $name=>$task){
             $task['parameters']['reviewRunId']=$id;

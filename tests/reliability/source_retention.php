@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/send-helpers.php';
 require __DIR__.'/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/source-retention.php';
 function check($ok,$why){if(!$ok)throw new RuntimeException($why);}
 function reject($fn){try{$fn();}catch(InvalidArgumentException|RuntimeException $e){return;}throw new RuntimeException('Unsafe action accepted');}
@@ -42,7 +43,11 @@ check(!zfsas_source_owned($copied,$id,'10'),'Received property copy granted sour
 $copied['properties']['org.zfs.snapsync:source']='10';unset($copied['properties']['org.zfs.snapsync:occurrence']);
 check(!zfsas_source_owned($copied,$id,'10'),'Incomplete ownership granted cleanup');
 $boundary=$p;$boundary['verified']=['snapshot'=>$source.'@s5','guid'=>'105'];
-$ordered=$rows;uasort($ordered,fn($a,$b)=>-zfsas_source_decimal($a['txg'],$b['txg']));
+$rows[$source.'@s4']['txg']='5';
+reject(fn()=>zfsas_source_inventory($source,$read));
+$rows[$source.'@s4']['txg']='4';
+$ordered=zfsas_source_inventory($source,$read);
+check(array_column($ordered,'txg')===['99','7','6','5','4','3','2','1'],'Source history lost creation order');
 $selection=zfsas_source_select($ordered,$boundary,[]);
 check(!in_array($source.'@s6',array_column($selection['candidates'],'snapshot'),true),'Deleted beyond successful checkpoint boundary');
 $plan=zfsas_source_plan($p,[$job],$read);
@@ -91,7 +96,8 @@ try{
  reject(fn()=>zfsas_source_save($sshConfig+['SEND_SOURCE_RETENTION'=>$sshSaved],[$sshJob],[$id=>'2'],[],$p['revision'],$membership,fn()=>[],$sshConfig));
  reject(fn()=>zfsas_source_save($sshConfig+['SEND_SOURCE_RETENTION'=>$sshSaved],[$sshJob],[$id=>'4'],[],$p['revision'],$membership,fn()=>[],$changedConnection));
  $saved=zfsas_source_save([],[$job],[$id=>'3'],[$id=>$token],$p['revision'],$membership);
- $config=['SEND_SOURCE_RETENTION'=>$saved];check(zfsas_source_policy($config,$job)['keep']===3,'Explicit review lost');
+ $config=['SEND_JOBS'=>"$id|tank/data|backup/data|1d|0G|0|local",'SEND_SOURCE_RETENTION'=>$saved];check(zfsas_source_policy($config,$job)['keep']===3,'Explicit review lost');
+ reject(fn()=>zfsas_source_save(['SEND_JOBS'=>'','SEND_SOURCE_RETENTION'=>$saved],[$job],[$id=>'3'],[],$p['revision'],$membership,fn()=>$rows));
  check(zfsas_source_save($config,[$job],[],[],$p['revision'],$membership)===$saved,'Unrelated save changed policy');
  reject(fn()=>zfsas_source_save($config,[$job],[$id=>'2'],[],$p['revision'],$membership));
  reject(fn()=>zfsas_source_save([],[$job],[$id=>'3'],[$id=>$token],'different',$membership));

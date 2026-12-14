@@ -9,8 +9,10 @@ try {
     $run=$journal->submit('batch',['manual'=>true,'tasks'=>['items'=>['kind'=>'batch','items'=>$items]]],1)['runId'];
     $task=$run.':items';$token=$journal->claim($task,1,1,'gen');$journal->started($task,$token,123,'123');
     $sequence=1;
-    $report=function($type,$payload) use (&$journal,&$sequence,$task,&$token) {
-        return $journal->workerReport(['taskId'=>$task,'token'=>$token,'generation'=>'gen','sequence'=>$sequence++,'type'=>$type,'payload'=>$payload],'gen',1);
+    $report=function($type,$payload) use (&$journal,&$sequence,$task,&$token,$root) {
+        $reply=$journal->workerReport(['taskId'=>$task,'token'=>$token,'generation'=>'gen','sequence'=>$sequence++,'type'=>$type,'payload'=>$payload],'gen',1);
+        check(ZfsasCoordinatorState::readCommitted($root)===$journal->state,'Delta replay differs at '.$type);
+        return $reply;
     };
     $grant=$report('item_chunk',[]);check(count($grant['items'])===50,'Chunk bound lost');
     $first=$grant['items'][0];$second=$grant['items'][1];

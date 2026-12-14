@@ -11,6 +11,8 @@ summary.operations.push({id:'coordinator:native',nativeId:'native-run',type:'rep
  for(const query of ['section=overview','section=snapshots','section=snapshots&tab=automation','section=replication','section=activity','section=tools','section=tools&tab=migrator','section=help']){
  const html=execFileSync('php',['-r','parse_str($argv[1],$_GET); require $argv[2];',query,plugin+'/php/workspace.php'],{encoding:'utf8'});
  const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors=[];let summaryRequests=0,mutationRequests=0,discoveryRequests=0,saveMode='ok',savePosts=[];page.on('pageerror',e=>errors.push(e.message));
+ let migrationStatus={},measurementFailed=false;
+ const migrationPosts=[];
  await page.route('http://workspace.test/**',async route=>{const url=new URL(route.request().url());
  if(url.pathname.endsWith('.png'))return route.fulfill({contentType:'image/png',body:fs.readFileSync(plugin+url.pathname.replace('/plugins/zfs.snapsync',''))});
  if(/\.(js|css)$/.test(url.pathname))return route.fulfill({contentType:url.pathname.endsWith('.js')?'application/javascript':'text/css',body:fs.readFileSync(plugin+url.pathname.replace('/plugins/zfs.snapsync',''),'utf8')});
@@ -26,7 +28,24 @@ summary.operations.push({id:'coordinator:native',nativeId:'native-run',type:'rep
  if(url.pathname.endsWith('send-queue-action.php')){mutationRequests++;const params=new URLSearchParams(route.request().postData()||'');if(['pause','resume'].includes(params.get('action')))summary.schedules[0].paused=params.get('action')==='pause';}
  if(url.pathname.endsWith('coordinator-status.php'))data={ok:true,available:true,autoPaused:false,runs:[{id:'test-run',kinds:['auto'],state:'running'}]};
  if(url.pathname.endsWith('workspace-summary.php')){summaryRequests++;data=summary;}
- if(url.pathname.endsWith('migrate-datasets-status.php') && url.searchParams.get('dataset'))data.preview={folders:[]};
+ if(url.pathname.endsWith('migrate-datasets-status.php')){
+   data.status=migrationStatus;
+   data.logTail=['Preserved source retained.'];
+   if(url.searchParams.get('mode')==='runtime')data={ok:true,status:data.status,logTail:data.logTail};
+   else if(url.searchParams.get('dataset')){
+     data.preview={folders:[{name:'app',state:'eligible',targetDataset:'tank/data/app',eligible:true,sizeBytes:measurementFailed?null:8589934592}],eligibleCount:1};
+     if(measurementFailed){data.previewError='Could not measure all eligible folders.';data.docker=null;}
+     else {
+       data.preview.review='a'.repeat(64);
+       data.docker.runningContainers=[{name:'web',restartName:'always',mounts:['/mnt/tank/data/app/<private>']}];
+     }
+   }
+ }
+ if(url.pathname.endsWith('migrate-datasets-action.php')){
+   migrationPosts.push({body:new URLSearchParams(route.request().postData()),headers:route.request().headers()});
+   migrationStatus={isActive:true,DATASET:'tank/data',STATE:'migrating',folders:[],containers:[]};
+   data={ok:true,message:'Migration started.'};
+ }
  return route.fulfill({contentType:'text/plain',body:'ZFSAS_JSON_BEGIN'+JSON.stringify(data)+'ZFSAS_JSON_END'});
  });
  await page.addInitScript(()=>{const original=window.setTimeout;window.setTimeout=(fn,ms,...args)=>original(fn,ms===20000?800:ms,...args);});
@@ -138,7 +157,50 @@ await page.keyboard.press('Escape');await page.waitForFunction(()=>!document.get
  await page.waitForFunction(()=>document.getElementById('interface-status').textContent.includes('Saved.'));
  assert(await page.locator('#interface-reload').isVisible());
  }
- if(query.endsWith('tab=migrator')){await page.selectOption('#migrate_dataset','tank/data');assert(await page.locator('#migrate_start').isDisabled());await page.locator('#migrate_preview').click();await page.waitForTimeout(100);await page.locator('#migrate-review-confirm').check();assert(await page.locator('#migrate_start').isEnabled());}
+ if(query.endsWith('tab=migrator')){
+   const start=page.locator('#migrate_start'),confirm=page.locator('#migrate-review-confirm');
+   const refresh=page.locator('#migrate_refresh'),back=page.locator('#migrate_back');
+   await page.selectOption('#migrate_dataset','tank/data');
+   assert(await start.isDisabled());
+   measurementFailed=true;
+   await page.locator('#migrate_preview').click();
+   await page.locator('#migrate_feedback').getByText(/Could not measure/).waitFor();
+   assert.match(await page.locator('#migrate_folder_rows').textContent(),/Unavailable/);
+   assert(await confirm.isDisabled() && await start.isDisabled());
+   measurementFailed=false;
+   await refresh.click();
+   await page.locator('#migrate_folder_rows').getByText('8.0 GB').waitFor();
+   assert.match(await page.locator('#migrate_container_rows').textContent(),/app\/<private>/);
+   assert.equal(await page.locator('#migrate_container_rows private').count(),0);
+   assert(await start.isDisabled());
+   await confirm.check();
+   assert(await start.isEnabled());
+   await page.locator('.zfsas-workspace').evaluate(el=>el.dataset.csrf='migration-fixture');
+   await start.evaluate(button=>{button.click();button.click();});
+   await page.locator('#summary_state').getByText('Migrating').waitFor();
+   assert.equal(migrationPosts.length,1);
+   assert.deepEqual(Object.fromEntries(migrationPosts[0].body),{action:'start',dataset:'tank/data',review:'a'.repeat(64),csrf_token:'migration-fixture'});
+   assert.equal(migrationPosts[0].headers['x-csrf-token'],'migration-fixture');
+   assert(await back.isHidden() && await start.isDisabled());
+   assert(await page.locator('#migrate_folder_rows').isVisible());
+   migrationStatus={STATE:'complete',DATASET:'tank/data',MESSAGE:'Migration complete.'};
+   await refresh.click();
+   await page.locator('#summary_state').getByText('Complete').waitFor();
+   await back.click();
+   assert(await page.locator('#migrate_dataset').isVisible() && !await confirm.isChecked());
+   assert(await start.isDisabled());
+   migrationStatus={recoveryPending:true};
+   await page.reload();
+   await page.locator('#migrate_waiting_notice').getByText(/recovery is pending/).waitFor();
+   assert.match(await page.locator('#migrate_page_status').textContent(),/recovery is pending/);
+   assert(await page.locator('#migrate_log').isVisible());
+   assert.match(await page.locator('#migrate_log').textContent(),/Preserved source retained/);
+   assert(await start.isDisabled() && await back.isHidden());
+   migrationStatus={isStale:true,STATE:'failed',DATASET:'tank/data'};
+   await refresh.click();
+   await page.locator('#migrate_waiting_notice').getByText(/worker stopped/).waitFor();
+   assert.equal(migrationPosts.length,1);
+ }
  fs.mkdirSync('/tmp/zfsas-ui-screenshots',{recursive:true});const name=query.replaceAll(/[=&]/g,'-');await page.screenshot({path:'/tmp/zfsas-ui-screenshots/'+name+'-light.png',fullPage:query!=='section=snapshots&tab=automation'});
  await page.evaluate(()=>document.body.style.backgroundColor='rgb(25,25,25)');await page.waitForTimeout(50);await page.screenshot({path:'/tmp/zfsas-ui-screenshots/'+name+'-dark.png',fullPage:true});
  await page.setViewportSize({width:900,height:1000});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Tablet overflow: '+query);

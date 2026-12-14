@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/interruption-identity.php';
 require_once __DIR__.'/replication-membership.php';
 require_once __DIR__.'/replication-plan.php';
 require_once __DIR__.'/operation-diagnostics.php';
@@ -18,18 +19,21 @@ function zfsas_recovery_receivers(array $job, ?callable $read=null): array
     if(!isset($rows[$pool]))throw new RuntimeException('Receiver pool identity is unavailable.');
     return $rows;
 }
-function zfsas_recovery_preflight(array $job,array $members,?callable $read=null): ?array
+function zfsas_recovery_preflight(array $job,array $members,?callable $read=null,string $endpoint='local'): ?array
 {
     $read ??= [ZfsasReplicationInspection::class,'command'];$receivers=zfsas_recovery_receivers($job,$read);$blocked=[];
     foreach($members as $m){
         if(!isset($receivers[$m['destination']]))continue;
         $token=trim($read(['get','-H','-o','value','receive_resume_token','--',$m['destination']]));
         if($token==='')throw new RuntimeException('Receiver interruption metadata is unavailable.');
-        if($token!=='-')$blocked[]=['source'=>$m['source'],'destination'=>$m['destination']];
+        if ($token!=='-') {
+            $blocked[]=['source'=>$m['source'],'destination'=>$m['destination'],
+                'sourceDatasetGuid'=>$m['sourceDatasetGuid'],'destinationDatasetGuid'=>$receivers[$m['destination']],
+                'receiverEndpoint'=>ZfsasEndpointIdentity::validate($endpoint),'resumeHash'=>hash('sha256',$token)];
+        }
     }
     if(!$blocked)return null;
-    $keys=array_map(static fn($m)=>$m['source'].'|'.$m['destination'],$blocked);sort($keys,SORT_STRING);
-    return ['blockedDigest'=>hash('sha256',json_encode($keys,JSON_THROW_ON_ERROR)),'outcome'=>'validation_failure','failureCode'=>'interrupted_receive','recoveryRequired'=>true,
+    return ['blockedDigest'=>zfsas_interruption_digest($blocked),'outcome'=>'validation_failure','failureCode'=>'interrupted_receive','recoveryRequired'=>true,
         'message'=>'An earlier transfer is unfinished at the destination. Review recovery before sending another snapshot.',
         'blockedReceivers'=>array_slice($blocked,0,20),'blockedCount'=>count($blocked)];
 }
@@ -74,6 +78,10 @@ function zfsas_recovery_inspect_member(array $p,?callable $read=null,?callable $
         $result=ZfsasReplicationInspection::inspect($request,$read,$readReceiver,$receiverEndpoint);
         if($result['outcome']!=='success')throw new InvalidArgumentException($result['message']);
         if($result['inspection']['sourceDatasetGuid']!==$p['sourceDatasetGuid'])throw new InvalidArgumentException('Source identity changed during recovery review.');
+        zfsas_replication_require_executable($result['inspection']);
+        if (isset($p['revision'])) {
+            zfsas_replication_plan($request,$result['inspection'],$p['revision'],$p['rateLimit'] ?? '0',$p['receiverCapture'] ?? null);
+        }
         return array_replace($base,['eligible'=>true,'request'=>$request,'inspection'=>$result['inspection'],'snapshot'=>$snapshot,
             'message'=>$result['inspection']['mode']==='already_received'?'Already received; verify without retransmitting.':($token!=='-'?'Resume this original interrupted snapshot.':'Retry this retained original snapshot.')]);
     }catch(Throwable $error){return $base+['message'=>zfsas_diagnostic_text($error->getMessage()).(!empty($error->diagnostic)?' ZFS: '.zfsas_diagnostic_text($error->diagnostic):'')];}

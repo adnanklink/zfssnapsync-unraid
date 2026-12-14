@@ -14,7 +14,10 @@ try {
         $map = array_column($rows, null, 'identity');
         foreach ($grant['items'] as $approved) {
             $payload = ['itemId'=>$approved['id'], 'fingerprint'=>$approved['fingerprint']];
-            zfsas_coordinator_worker_report('item_start', $sequence++, $payload);
+            $start = zfsas_coordinator_worker_report('item_start', $sequence++, $payload);
+            if (($start['authorized'] ?? false) !== true || ($start['itemId'] ?? null) !== $approved['id']) {
+                throw new RuntimeException('Missing coordinator authorization for the selected snapshot.');
+            }
             $item = $approved['spec'];
             if ($error || $batch['configRevision'] !== zfsas_config_revision(zfsas_sm_plugin_config_dir())) {
                 $item['state'] = 'skipped'; $item['error'] = $error ?: 'Configuration changed after review';

@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/snapshot-cleanup.php';
 
-function zfsas_sm_batches_dir() { return zfsas_ops_root_dir() . '/snapshot-batches'; }
+function zfsas_sm_batches_dir() { return '/tmp/zfs-snapsync-coordinator/snapshot-batches'; }
 function zfsas_sm_batch_path($token)
 {
     if (!is_string($token) || !preg_match('/^[a-f0-9]{32}$/', $token)) { throw new RuntimeException('Invalid batch token.'); }
@@ -16,16 +16,15 @@ function zfsas_sm_batch_lock($token)
     zfsas_sm_ensure_dir(zfsas_sm_batches_dir());
     $lock = fopen(zfsas_sm_batch_path($token) . '.lock', 'c');
     if (!$lock || !flock($lock, LOCK_EX)) { throw new RuntimeException('Unable to lock batch.'); }
-    zfsas_ops_apply_owner(zfsas_sm_batch_path($token) . '.lock');
-    @chmod(zfsas_sm_batch_path($token) . '.lock', 0660);
+    @chmod(zfsas_sm_batch_path($token) . '.lock', 0600);
     return $lock;
 }
-function zfsas_sm_new_batch($dataset, $action)
+function zfsas_sm_new_batch($dataset, $action, ?string $revision = null)
 {
     if (!zfsas_sm_is_valid_dataset_name($dataset) || !in_array($action, ['delete', 'hold', 'release', 'rollback', 'take_snapshot'], true)) { throw new RuntimeException('Invalid dataset or action.'); }
     return ['token' => bin2hex(random_bytes(16)), 'dataset' => $dataset, 'action' => $action,
         'state' => 'draft', 'created' => time(), 'expires' => time() + 300, 'items' => [],
-        'configRevision' => zfsas_config_revision(zfsas_sm_plugin_config_dir())];
+        'configRevision' => $revision ?? zfsas_config_read_pair(zfsas_sm_plugin_config_dir())['revision']];
 }
 function zfsas_sm_pending_snapshot_actions($dataset)
 {
@@ -40,8 +39,33 @@ function zfsas_sm_pending_snapshot_actions($dataset)
     }
     return $pending;
 }
+// Creation authorizes an absent name. Other actions authorize an existing GUID.
+function zfsas_sm_creation_error(string $dataset, array $item, array $rows): string
+{
+    $snapshot = $item['snapshot'] ?? '';
+    if (!is_string($snapshot) || !str_starts_with($snapshot, $dataset . '@')
+        || !zfsas_sm_is_valid_snapshot_name(substr($snapshot, strlen($dataset) + 1))
+        || ($item['guid'] ?? null) !== '' || ($item['identity'] ?? null) !== $snapshot . '#') {
+        return 'Choose a valid snapshot name for this dataset.';
+    }
+    foreach ($rows as $row) {
+        if ($row['snapshot'] === $snapshot) { return 'Snapshot already exists. Choose a new name.'; }
+    }
+    return '';
+}
+
 function zfsas_sm_batch_review(array &$batch, array $rows)
 {
+    if ($batch['action'] === 'take_snapshot') {
+        if (count($batch['items']) !== 1) { throw new RuntimeException('Choose one snapshot name to create.'); }
+        $error = zfsas_sm_creation_error($batch['dataset'], $batch['items'][0], $rows);
+        if ($error !== '') { throw new RuntimeException($error); }
+        $batch['items'][0] = array_replace($batch['items'][0], [
+            'state' => 'queued', 'candidate' => true, 'reason' => 'Create this snapshot',
+        ]);
+        $batch['state'] = 'review';
+        return;
+    }
     $map = array_column($rows, null, 'identity');
     foreach ($batch['items'] as &$item) {
         $row = $map[$item['identity']] ?? null;
@@ -101,71 +125,41 @@ function zfsas_sm_start_batch_worker($dataset, $token)
     return $response['result'];
 }
 function zfsas_sm_dataset_gates($dataset) { return zfsas_ops_dataset_gates($dataset); }
-/** Called with the batch lock and dataset gates held by the granted worker. */
-function zfsas_sm_execute_item(array &$batch, array &$item, array $map)
-{
-    if (!in_array($item['state'], ['queued', 'running'], true)) { return; }
-    // An interrupted mutation has no committed outcome. In particular, repeating
-    // rollback could discard writes made after the first rollback. Deletion uses
-    // its own stable command ID and result evidence, so it can be reconciled.
-    if ($item['state'] === 'running' && $batch['action'] !== 'delete') {
-        $item['state'] = 'failed';
-        $item['recoveryRequired'] = true;
-        $item['error'] = 'Execution was interrupted before its result was saved. Review current ZFS state before approving a new batch.';
-        zfsas_sm_batch_store($batch);
-        return;
-    }
-    $item['state'] = 'running';
-    $item['executionStartedAt'] = time();
-    zfsas_sm_batch_store($batch); // Intent must be published before the operation.
-    zfsas_sm_execute_item_action($batch, $item, $map);
-    $item['executionFinishedAt'] = time();
-    zfsas_sm_batch_store($batch); // Never defer successful item evidence to chunk end.
-}
-
-function zfsas_sm_execute_item_action(array &$batch, array &$item, array $map)
+// The coordinator commits item_start before this call and item_result after it.
+// Deletion has a separate executor and authorization protocol.
+function zfsas_sm_execute_item_action(array $batch, array &$item, array $map)
 {
     $dataset = $batch['dataset']; $action = $batch['action'];
-    $row = $map[$item['identity']] ?? null;
-    if ($action === 'delete') {
-        $id = 'sm-' . $batch['token'] . '-' . substr(hash('sha256', $item['identity']), 0, 16);
-        $pending = $row['pendingDeleteJobId'] ?? '';
-        if (is_file(zfsas_ops_status_dir() . '/delete-results/' . $id . '.result') || $pending === $id) {
-            $item['deleteJobId'] = $id; $item['state'] = 'deleting'; return;
-        }
+    if (!in_array($action, ['take_snapshot', 'hold', 'release', 'rollback'], true)) {
+        throw new InvalidArgumentException('Unsupported snapshot worker action.');
     }
     if ($action === 'take_snapshot') {
-        if (in_array($item['snapshot'], array_column($map, 'snapshot'), true)) { $item['state'] = 'skipped'; $item['error'] = 'Snapshot already exists'; return; }
+        $error = zfsas_sm_creation_error($dataset, $item, $map);
+        if ($error !== '') { $item['state'] = 'skipped'; $item['error'] = $error; return; }
         $command = 'zfs snapshot ' . escapeshellarg($item['snapshot']);
     } else {
-        if (!$row || (string) $row['guid'] !== (string) $item['guid']) {
+        $row = $map[$item['identity']] ?? null;
+        if (!$row || $row['snapshot'] !== $item['snapshot'] || $row['guid'] !== $item['guid']) {
             $item['state'] = 'skipped'; $item['error'] = 'Snapshot missing or GUID changed'; return;
         }
-        // Refresh this item's properties at the operation boundary, including holds.
-        $live = zfsas_sm_exec_lines('zfs list -H -p -t snapshot -o name,creation,used,written,userrefs,guid,createtxg,clones ' . escapeshellarg($item['snapshot']), $rc);
-        $tags = $row['holdTags'];
-        if ($rc !== 0 || !$live) { $item['state'] = 'skipped'; $item['error'] = 'Metadata no longer available'; return; }
-        $p = explode("\t", $live[0]);
-        if ((int) ($p[4] ?? 0) > 0) { $tags = zfsas_sm_snapshot_hold_tags($item['snapshot']); } else { $tags = []; }
-        $parsed = zfsas_sm_inventory_rows($dataset, $live, [$item['snapshot'] => $tags]);
-        $row = array_merge($row, $parsed[0] ?? ['metadataComplete' => false]);
+        // A failed hold query is not evidence that a release already succeeded.
+        $live = zfsas_sm_read_snapshot_metadata($dataset, $item['snapshot'], $error);
+        if ($error || count($live) !== 1 || !$live[0]['metadataComplete']) {
+            $item['state'] = 'failed';
+            $item['error'] = $error ?: 'Cannot verify snapshot metadata and holds. Refresh and review before retrying.';
+            return;
+        }
+        if ($live[0]['identity'] !== $item['identity']) {
+            $item['state'] = 'skipped'; $item['error'] = 'Snapshot name or GUID changed'; return;
+        }
+        $row = array_replace($row, $live[0]);
         zfsas_sm_ignore_owned_pending($row, $batch);
         $row['activeTransfer'] = zfsas_sm_dataset_has_transfer($dataset);
-        if ($row['guid'] !== $item['guid']) { $item['state'] = 'skipped'; $item['error'] = 'Snapshot GUID changed'; return; }
         if (($action === 'hold' && $row['pluginHeld']) || ($action === 'release' && !$row['pluginHeld'])) {
-            $item['state'] = 'completed'; $item['error'] = ''; return; // Crash recovery is idempotent.
+            $item['state'] = 'completed'; $item['error'] = ''; return;
         }
         $reason = zfsas_sm_exclusion($action, $row);
         if ($reason !== '') { $item['state'] = 'skipped'; $item['error'] = $reason; return; }
-        if ($action === 'delete') {
-            $id = 'sm-' . $batch['token'] . '-' . substr(hash('sha256', $item['identity']), 0, 16);
-            $row['deleteJobId'] = $id;
-            $row['deferWorker'] = true;
-            $item['deleteJobId'] = $id;
-            if (zfsas_ops_enqueue_snapshot_delete($dataset, $row, false, $error)) { $item['state'] = 'deleting'; }
-            else { $item['state'] = 'failed'; $item['error'] = $error; }
-            return;
-        }
         if ($action === 'rollback') {
             foreach ($map as $other) {
                 if ($other['createdEpoch'] > $row['createdEpoch']) { $item['state'] = 'skipped'; $item['error'] = 'Newer snapshots exist; rollback would remove unselected snapshots'; return; }

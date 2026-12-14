@@ -12,7 +12,7 @@ z(['create','-o','mountpoint='.$fixture.'/data',$source]);file_put_contents($fix
 $realZfs=trim(shell_exec('command -v zfs'));
 file_put_contents('/tmp/refresh-throttle.py',"import sys,time\nwhile True:\n b=sys.stdin.buffer.read(65536)\n if not b: break\n sys.stdout.buffer.write(b);sys.stdout.buffer.flush();time.sleep(.03)\n");
 file_put_contents('/usr/local/bin/zfs',"#!/bin/bash\nset -o pipefail\nif [[ \"\$1\" == send && \"\$2\" == -vP ]]; then\n echo transfer >> /tmp/refresh-zfs-sends\n ".escapeshellarg($realZfs)." \"\$@\" | python3 /tmp/refresh-throttle.py\nelse exec ".escapeshellarg($realZfs)." \"\$@\"; fi\n");chmod('/usr/local/bin/zfs',0755);
-exec('mount -t tmpfs -o size=8m tmpfs /boot',$output,$code);check($code===0,'Cannot isolate flash');
+exec('mount -t tmpfs -o size=8m,mode=0755 tmpfs /boot',$output,$code);check($code===0,'Cannot isolate flash');
 $config='/boot/config/plugins/zfs.snapsync';mkdir($config,0770,true);
 file_put_contents($config.'/zfs_snapsync.conf',"DATASETS=''\nPREFIX=snapsync-auto-\n");file_put_contents($config.'/zfs_send.conf',zfsas_send_render_config(zfsas_send_defaults()));
 @mkdir('/var/local/emhttp',0770,true);file_put_contents('/var/local/emhttp/var.ini','mdState="STARTED"');

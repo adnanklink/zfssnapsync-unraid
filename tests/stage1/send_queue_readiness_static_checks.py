@@ -37,27 +37,15 @@ def main() -> int:
         "function zfs_pool_actionable",
         "send readiness must verify destination pool actionability before prep/send work",
     )
-    assert_contains(
-        lib,
-        "function scheduled_send_job_zfs_actionable",
-        "scheduled queue decisions need a combined source/destination ZFS readiness guard",
-    )
-    assert_contains(
-        lib,
-        "scheduled_send_job_zfs_actionable \"$job_id\" readiness_message || {",
-        "queue kicker must defer due scheduled sends before enqueue when source/destination ZFS is not ready",
-    )
-    assert_in_order(
-        lib,
-        "scheduled_send_job_zfs_actionable \"$job_id\" readiness_message || {",
-        "due_jobs+=(\"$job_id\")",
-        "readiness guard must run before scheduled jobs are added to due_jobs/enqueued",
-    )
-    assert_contains(
-        kicker,
-        "scheduled_send_job_zfs_actionable \"$job_id\" readiness_message || {",
-        "manual send-all kicker must also defer schedules that are not ZFS-actionable",
-    )
+    if "watchdog" in kicker or "enqueue_" in kicker or "enqueue_scheduled_send_jobs_due" in lib:
+        raise AssertionError("legacy queue must never admit native work or start the watchdog")
+    assert_in_order(kicker, "coordinator-client.php replication_now", "load_send_config",
+                    "manual sends must reach the coordinator before any legacy work")
+    native = (LIB.parent.parent / "php/replication-schedule-worker.php").read_text()
+    assert_in_order(native, "zfsas_replication_membership(", "zfsas_replication_publish_plan(",
+                    "native admission must validate membership before scheduling snapshots")
+    assert_in_order(native, "zfsas_recovery_preflight(", "zfsas_replication_publish_plan(",
+                    "the captured receiver must be checked before scheduling snapshots")
 
     prepare_snapshot_body = worker.split("prepare_scheduled_job_snapshot() {", 1)[1].split("\n}\n", 1)[0]
     assert_contains(
@@ -81,13 +69,6 @@ def main() -> int:
         "send_destination_actionable_for_transport \"$destination_root\" readiness_message || {",
         "scheduled prepare must recheck transport-aware destination readiness before creating source checkpoints",
     )
-    scheduled_actionable_body = lib.split("function scheduled_send_job_zfs_actionable() {", 1)[1].split("\n}\n", 1)[0]
-    assert_contains(
-        scheduled_actionable_body,
-        "send_destination_actionable_for_schedule_transport \"$dest_root\" \"$send_transport\" dest_message",
-        "scheduled enqueue readiness must require the transport-specific destination parent/root to be actionable, not just the pool",
-    )
-
     destination_actionable_body = lib.split("send_destination_actionable() {", 1)[1].split("\n}\n", 1)[0]
     assert_contains(
         destination_actionable_body,
@@ -130,11 +111,6 @@ def main() -> int:
         lib,
         "send_destination_pool_actionable_for_schedule_transport()",
         "pool prep needs a transport-aware destination-pool readiness helper so SSH prep checks the receiver, not the sender",
-    )
-    assert_contains(
-        lib,
-        "job[SEND_TRANSPORT]=\"$send_transport\"",
-        "pool prep jobs must persist their transport so SSH prep does not fall back to local pool checks",
     )
     process_pool_prep_body = worker.split("process_pool_prep_job() {", 1)[1].split("\n}\n", 1)[0]
     assert_contains(

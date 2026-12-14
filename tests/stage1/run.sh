@@ -279,6 +279,10 @@ case "$cmd" in
     args=" $* "
     if [[ "$args" == *" -o name "* && "$args" == *" -t filesystem,volume "* ]]; then
       dataset="${@: -1}"
+      if [[ "$dataset" == filesystem,volume ]]; then
+        cut -f1 "$datasets_file"
+        exit 0
+      fi
       if dataset_exists "$dataset"; then
         printf '%s\n' "$dataset"
         exit 0
@@ -297,6 +301,12 @@ case "$cmd" in
       exit 0
     fi
 
+    if [[ "$args" == *" -o name,guid,createtxg,creation,userrefs,clones,used,written "* ]]; then
+      dataset="${@: -1}"
+      awk -F '\t' -v dataset="$dataset" 'BEGIN{OFS=FS}
+        $2==dataset || index($2,dataset "/")==1 {print $1,NR,$3,$3,$6,"-",$4,$5}' "$snaps_file"
+      exit 0
+    fi
     if [[ "$args" == *" -o name,creation "* ]]; then
       dataset="${@: -1}"
       awk -F '\t' -v dataset="$dataset" '
@@ -432,13 +442,15 @@ run_case() {
     path_prefix="$(dirname "$TEST_BASH_BIN"):${path_prefix}"
   fi
 
-  if ! PATH="${path_prefix}:${PATH}" \
+  local actual=0 expected="${2:-0}"
+  PATH="${path_prefix}:${PATH}" \
     MOCK_STATE_DIR="${case_dir}/state" \
     MOCK_NOW_EPOCH="${MOCK_NOW_EPOCH:-2000000000}" \
     POST_DELETE_RECHECK_WAIT_SECONDS="${POST_DELETE_RECHECK_WAIT_SECONDS_OVERRIDE:-2}" \
     POST_DELETE_RECHECK_INTERVAL_SECONDS="${POST_DELETE_RECHECK_INTERVAL_SECONDS_OVERRIDE:-1}" \
     TZ=UTC \
-      "${case_dir}/zfs_snapsync" > "${case_dir}/stdout.log" 2>&1; then
+      "${case_dir}/zfs_snapsync" > "${case_dir}/stdout.log" 2>&1 || actual=$?
+  if [[ "$actual" != "$expected" ]]; then
     TEST_FAILED=1
     echo "Case failed: ${case_dir}" >&2
     sed -n '1,240p' "${case_dir}/stdout.log" >&2 || true
@@ -448,7 +460,7 @@ run_case() {
   fi
 }
 
-test_zero_change_housekeeping() {
+test_zero_written_keep_all() {
   local case_dir
   case_dir="$(new_case zero_change)"
 
@@ -465,8 +477,8 @@ EOF
   run_case "${case_dir}"
 
   assert_snapshot_exists "${case_dir}" "tank/data@snapsync-auto-2026-01-03_00-00-00"
-  assert_snapshot_missing "${case_dir}" "tank/data@snapsync-auto-2026-01-02_00-00-00"
-  assert_file_contains "${case_dir}/log/summary.log" "Deleted as zero-change housekeeping: 1"
+  assert_snapshot_exists "${case_dir}" "tank/data@snapsync-auto-2026-01-02_00-00-00"
+  assert_file_contains "${case_dir}/log/summary.log" "Snapshots deleted: 0"
 }
 
 test_held_and_leased_snapshots_survive_time_cleanup() {
@@ -492,6 +504,41 @@ EOF
   assert_file_contains "${case_dir}/log/summary.log" "Skipped because held or leased: 1"
 }
 
+test_decimal_targets_before_cleanup() {
+  local case_dir
+  case_dir="$(new_case decimal_targets)"
+  cat > "${case_dir}/state/pools.tsv" <<'EOF'
+tank	9000000000	0	1000000000000	9000000000	99%	ONLINE
+EOF
+  cat > "${case_dir}/state/snaps.tsv" <<'EOF'
+tank/a@snapsync-auto-a-old	tank/a	1999998000	5000000000	10	0	5000000000
+tank/a@snapsync-auto-a-new	tank/a	1999999800	0	0	0	0
+tank/b@snapsync-auto-b-old	tank/b	1999998800	5000000000	10	0	5000000000
+tank/b@snapsync-auto-b-new	tank/b	1999999900	0	0	0	0
+EOF
+  write_config "$case_dir" "tank/a:0G,tank/b:010GB,tank/data:08G"
+  printf '%s\n' 'KEEP_ALL_FOR_DAYS=08' 'KEEP_DAILY_UNTIL_DAYS=010' >> "$case_dir/config/zfs_snapsync.conf"
+  run_case "$case_dir"
+  assert_file_contains "$case_dir/stdout.log" "min_required=10737418240"
+  assert_snapshot_exists "$case_dir" "tank/a@snapsync-auto-a-old"
+  assert_snapshot_missing "$case_dir" "tank/b@snapsync-auto-b-old"
+
+  case_dir="$(new_case overflow_before_cleanup)"
+  write_config "$case_dir" "tank/data:16777216T"
+  cat > "${case_dir}/state/snaps.tsv" <<'EOF'
+tank/data@snapsync-auto-old	tank/data	1900000000	10	10	0	10
+tank/data@snapsync-auto-new	tank/data	1999999900	10	10	0	10
+EOF
+  run_case "$case_dir" 1
+  assert_file_contains "$case_dir/stdout.log" "Invalid Auto selection or free-space target"
+  assert_snapshot_exists "$case_dir" "tank/data@snapsync-auto-old"
+  write_config "$case_dir" "tank/data:0G"
+  echo 'KEEP_ALL_FOR_DAYS=18446744073709551617' >> "$case_dir/config/zfs_snapsync.conf"
+  run_case "$case_dir" 1
+  assert_file_contains "$case_dir/stdout.log" "KEEP_ALL_FOR_DAYS must be an integer"
+  assert_snapshot_exists "$case_dir" "tank/data@snapsync-auto-old"
+}
+
 test_low_space_skips_non_reclaimable_snapshots() {
   local case_dir
   case_dir="$(new_case non_reclaimable)"
@@ -505,7 +552,8 @@ tank/data@snapsync-auto-a	tank/data	1999999000	0	10	0	0
 tank/data@snapsync-auto-b	tank/data	1999998900	0	15	0	0
 EOF
 
-  run_case "${case_dir}"
+  run_case "${case_dir}" 1
+  assert_file_contains "${case_dir}/log/summary.log" "No selected dataset received a verified snapshot"
 
   assert_snapshot_exists "${case_dir}" "tank/data@snapsync-auto-a"
   assert_snapshot_exists "${case_dir}" "tank/data@snapsync-auto-b"
@@ -617,13 +665,14 @@ tank/root/child@snapsync-auto-old	tank/root/child	1999998700	10000000000	10	0	10
 tank/root/child@snapsync-auto-new	tank/root/child	1999999900	0	0	0	0
 EOF
 
-  run_case "${case_dir}"
+  run_case "${case_dir}" 1
+  assert_file_contains "${case_dir}/log/summary.log" "No selected dataset received a verified snapshot"
 
   assert_snapshot_missing "${case_dir}" "tank/root/child@snapsync-auto-old"
   assert_snapshot_exists "${case_dir}" "tank/root/child@snapsync-auto-new"
   assert_file_contains "${case_dir}/stdout.log" "deleting oldest eligible snapshot: tank/root/child@snapsync-auto-old"
   assert_file_not_contains "${case_dir}/stdout.log" "Snapshot destroy command failed for 'tank/root/child@snapsync-auto-old'"
-  assert_file_contains "${case_dir}/log/summary.log" "Result: Success"
+  assert_file_contains "${case_dir}/log/summary.log" "Result: Failed"
 }
 
 test_low_space_deletes_zero_used_chain_leaders() {
@@ -640,7 +689,8 @@ tank/data@snapsync-auto-middle	tank/data	1999998800	60000000000	67108864	0	60000
 tank/data@snapsync-auto-newest	tank/data	1999999900	0	0	0	0
 EOF
 
-  run_case "${case_dir}"
+  run_case "${case_dir}" 1
+  assert_file_contains "${case_dir}/log/summary.log" "No selected dataset received a verified snapshot"
 
   assert_snapshot_missing "${case_dir}" "tank/data@snapsync-auto-oldest"
   assert_snapshot_missing "${case_dir}" "tank/data@snapsync-auto-middle"
@@ -684,7 +734,8 @@ tank/data@snapsync-auto-old	tank/data	1999998800	30000000000	10	0	30000000000
 tank/data@snapsync-auto-new	tank/data	1999999900	70000000000	10	0	70000000000
 EOF
 
-  run_case "${case_dir}"
+  run_case "${case_dir}" 1
+  assert_file_contains "${case_dir}/log/summary.log" "No selected dataset received a verified snapshot"
 
   assert_snapshot_missing "${case_dir}" "tank/data@snapsync-auto-old"
   assert_snapshot_exists "${case_dir}" "tank/data@snapsync-auto-new"
@@ -711,7 +762,7 @@ EOF
   assert_file_contains "${case_dir}/stdout.log" "Creating snapshot: tank/live@snapsync-auto-"
   assert_file_not_contains "${case_dir}/stdout.log" "Creating snapshot: tank/missing@snapsync-auto-"
   assert_file_contains "${case_dir}/log/summary.log" "Configured datasets skipped because missing: 1"
-  assert_file_contains "${case_dir}/log/summary.log" "Result: Success"
+  assert_file_contains "${case_dir}/log/summary.log" "Result: Partial coverage"
 }
 
 test_lock_loser_does_not_run_log_maintenance() {
@@ -752,12 +803,14 @@ EOF
 }
 
 main() {
-  test_zero_change_housekeeping
-  echo "PASS: zero-change housekeeping"
+  test_zero_written_keep_all
+  echo "PASS: zero-written points respect keep-all"
 
   test_held_and_leased_snapshots_survive_time_cleanup
   echo "PASS: held/leased snapshots survive time cleanup"
 
+  test_decimal_targets_before_cleanup
+  echo "PASS: decimal and zero targets, overflow refusal before age cleanup"
   test_low_space_skips_non_reclaimable_snapshots
   echo "PASS: low-space skips non-reclaimable snapshots"
 

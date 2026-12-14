@@ -18,15 +18,13 @@ final class ZfsasCoordinatorSocket
         }
         $parent = dirname($path);
         if (is_link($parent) || is_link($path)) { throw new RuntimeException('Unsafe coordinator socket path.'); }
-        if (!is_dir($parent) && !mkdir($parent, 0770, true)) { throw new RuntimeException('Cannot create socket directory.'); }
+        zfsas_private_directory($parent);
         // The caller must already own the permanent coordinator lock. A socket
         // pathname can outlive a crashed process; its inode is not ownership.
         if (file_exists($path) && !unlink($path)) { throw new RuntimeException('Cannot replace stale coordinator socket.'); }
         $this->server = stream_socket_server('unix://' . $path, $code, $error);
         if (!$this->server) { throw new RuntimeException('Cannot listen on coordinator socket: ' . $error); }
-        chmod($path, 0660);
-        @chown($parent, 'nobody'); @chgrp($parent, 'users');
-        @chown($path, 'nobody'); @chgrp($path, 'users');
+        if (!chmod($path,0600)) { throw new RuntimeException('Cannot protect coordinator socket.'); }
         stream_set_blocking($this->server, false);
         $this->path = $path; $this->handler = $handler; $this->tick = $tick;
     }
@@ -79,10 +77,18 @@ final class ZfsasCoordinatorSocket
                 }
                 // Unexpected publication errors are fatal: never acknowledge
                 // further commands using state that may not have committed.
-                $this->clients[$id]['output'] = json_encode($response, JSON_THROW_ON_ERROR) . "\n";
+                $encoded=json_encode($response,JSON_THROW_ON_ERROR)."\n";
+                unset($response['result']);
+                // A slow status reader must not consume the memory needed for worker grants.
+                if (($request['action'] ?? '')==='status' && strlen($encoded)+array_sum(array_map(
+                    static fn($client)=>strlen($client['output'] ?? ''),$this->clients))>4194304) {
+                    $encoded=json_encode(['ok'=>false,'error'=>'Status readers are busy. Retry shortly.'])."\n";
+                }
+                $this->clients[$id]['output']=$encoded;
+                unset($encoded);
                 // UI reads and rejected requests must not turn idle waiting into
                 // repeated admission/recovery scans. The watchdog still wakes it.
-                if ($response['ok'] && !in_array($request['action'] ?? '', ['status','handshake','operation_detail','recovery_status'],true)) { $nextTick = 0; }
+                if ($response['ok'] && !in_array($request['action'] ?? '', ['status','handshake','barrier','retirement_status','operation_detail','recovery_status'],true)) { $nextTick = 0; }
             }
             foreach ($write as $stream) {
                 $id = (int) $stream;

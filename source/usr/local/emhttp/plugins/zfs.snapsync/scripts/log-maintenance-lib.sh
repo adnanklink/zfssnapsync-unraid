@@ -1,9 +1,11 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/private-storage-lib.sh
 
 zfsas_log_apply_owner() {
   local path="$1"
-  chown nobody "$path" >/dev/null 2>&1 || true
-  chgrp users "$path" >/dev/null 2>&1 || true
+  [[ ! -L "$path" && -f "$path" && "$(stat -c %h "$path")" == 1 ]] || return 1
+  [[ -O "$path" ]] || chown -h root:root "$path"
 }
 
 zfsas_log_dir_is_plugin_owned() {
@@ -18,29 +20,16 @@ zfsas_log_dir_is_plugin_owned() {
   return 1
 }
 
-zfsas_log_repair_system_dir_if_needed() {
-  local dir="$1"
-
-  [[ "$dir" == "/var/log" ]] || return 0
-  chmod 0755 "$dir" >/dev/null 2>&1 || true
-  chown root "$dir" >/dev/null 2>&1 || true
-  chgrp root "$dir" >/dev/null 2>&1 || true
-}
-
 zfsas_log_ensure_file() {
   local path="$1"
   local mode="${2:-0640}"
   local dir
 
   dir="$(dirname "$path")"
-  mkdir -p "$dir" >/dev/null 2>&1 || return 1
   if zfsas_log_dir_is_plugin_owned "$dir"; then
-    chmod 0775 "$dir" >/dev/null 2>&1 || true
-    zfsas_log_apply_owner "$dir"
-  else
-    zfsas_log_repair_system_dir_if_needed "$dir"
+    zfsas_private_dir "$dir" || return 1
   fi
-
+  [[ ! -L "$path" && -d "$dir" && ( ! -e "$path" || -f "$path" ) ]] || return 1
   touch "$path" >/dev/null 2>&1 || return 1
   chmod "$mode" "$path" >/dev/null 2>&1 || true
   zfsas_log_apply_owner "$path"
@@ -175,13 +164,13 @@ zfsas_log_prepare_for_append() {
   [[ "$size" =~ ^[0-9]+$ ]] || return 0
   (( size > max_bytes )) || return 0
 
-  mkdir -p /tmp/zfs-snapsync-log-compact >/dev/null 2>&1 || true
+  zfsas_private_dir /tmp/zfs-snapsync-log-compact || return 1
   lock_token="$(zfsas_log_compaction_lock_token "$log_path")"
   lock_dir="/tmp/zfs-snapsync-log-compact/${lock_token}.lockdir"
   lock_file="/tmp/zfs-snapsync-log-compact/${lock_token}.lock"
   if command -v flock >/dev/null 2>&1; then
-    : > "$lock_file" 2>/dev/null || return 0
-    exec {lock_fd}> "$lock_file" || return 0
+    zfsas_safe_runtime_file "$lock_file" || return 1
+    exec {lock_fd}>> "$lock_file" || return 1
     flock -n "$lock_fd" || {
       eval "exec ${lock_fd}>&-"
       return 0

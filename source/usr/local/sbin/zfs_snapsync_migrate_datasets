@@ -1,5 +1,14 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/private-storage-lib.sh
 set -Eeuo pipefail
+umask 077
+zfsas_require_stable_install
+shopt -s inherit_errexit
+PHP_DIR=/usr/local/emhttp/plugins/zfs.snapsync/php
+REVIEW=""
+RECOVERY_INODE=""
+FOLDER_INODES=()
 IFS=$'\n\t'
 
 ZFSAS_LOG_HELPER="/usr/local/emhttp/plugins/zfs.snapsync/scripts/log-maintenance-lib.sh"
@@ -30,7 +39,6 @@ PERCENT_SAFETY_MARGIN=10
 CURRENT_FOLDER_INDEX=-1
 ACTIVE_DATASET=""
 ACTIVE_MOUNTPOINT=""
-ACTIVE_MOUNTPOINT_REAL=""
 STATE="preparing"
 MESSAGE="Preparing dataset migration."
 CURRENT_STEP="preparing"
@@ -47,7 +55,6 @@ ENDED_EPOCH=""
 PID="$$"
 LAST_ERROR=""
 EXIT_CODE=0
-MIGRATION_COMPLETE=0
 NEEDS_CONTAINER_RECOVERY=0
 RECOVERY_PHASE=""
 RECOVERY_DATASET_GUID=""
@@ -80,7 +87,6 @@ CONTAINER_IDS=()
 CONTAINER_NAMES=()
 CONTAINER_RESTART_NAMES=()
 CONTAINER_RESTART_MAXS=()
-CONTAINER_NETWORK_MODES=()
 CONTAINER_FOLDER_INDEXES=()
 CONTAINER_DEPENDENCY_REFS=()
 CONTAINER_DEPENDENCY_INDEXES=()
@@ -90,7 +96,6 @@ CONTAINER_POLICY_DISABLED=()
 CONTAINER_START_STATES=()
 CONTAINER_LAST_ERRORS=()
 
-declare -A FOLDER_INDEX_BY_NAME=()
 declare -A CONTAINER_INDEX_BY_NAME=()
 declare -A CONTAINER_INDEX_BY_ID=()
 
@@ -144,264 +149,177 @@ list_remove_word() {
   printf '%s' "$result"
 }
 
-normalize_word_list() {
-  printf '%s\n' "$1" | tr '[:space:]' '\n' | sed '/^$/d'
-}
-
 log() {
   printf '[%s] %s\n' "$(date '+%F %T')" "$(zfsas_log_sanitize_text "$*")"
 }
 
-kv_escape() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\"/\\\"}"
-  printf '%s' "$value"
-}
-
-sanitize_tsv() {
-  local value="$1"
-  value="${value//$'\t'/\\t}"
-  value="${value//$'\n'/\\n}"
-  value="${value//$'\r'/}"
-  printf '%s' "$value"
-}
-
 apply_owner() {
   local path="$1"
-  chown nobody "$path" >/dev/null 2>&1 || true
-  chgrp users "$path" >/dev/null 2>&1 || true
+  zfsas_safe_runtime_file "$path" || die "Unsafe runtime file."
+  chmod 0600 "$path"
 }
 
 ensure_dir() {
-  local path="$1"
-  mkdir -p "$path"
-  chmod 0775 "$path" >/dev/null 2>&1 || true
-  apply_owner "$path"
+  zfsas_private_dir "$1" || die "Untrusted migration directory."
+}
+
+# Write each row in-process. Calling a command substitution for every field
+# forks thousands of shells per progress update on a large folder plan.
+write_tsv_row() {
+  local IFS=$'\t'
+  local -a fields=("$@")
+  fields=("${fields[@]//$'\t'/\\t}")
+  fields=("${fields[@]//$'\n'/\\n}")
+  fields=("${fields[@]//$'\r'/}")
+  printf '%s\n' "${fields[*]}"
 }
 
 write_containers_file() {
-  : > "$CONTAINERS_FILE"
-  local index
+  local index tmp
+  tmp="$(mktemp "${CONTAINERS_FILE}.XXXXXX")"
   for index in "${!CONTAINER_IDS[@]}"; do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$(sanitize_tsv "${CONTAINER_IDS[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_NAMES[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_RESTART_NAMES[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_RESTART_MAXS[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_WAS_RUNNING[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_POLICY_DISABLED[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_START_STATES[$index]}")" \
-      "$(sanitize_tsv "${CONTAINER_LAST_ERRORS[$index]}")" \
-      >> "$CONTAINERS_FILE"
-  done
-  chmod 0640 "$CONTAINERS_FILE" >/dev/null 2>&1 || true
-  apply_owner "$CONTAINERS_FILE"
+    write_tsv_row "${CONTAINER_IDS[index]}" "${CONTAINER_NAMES[index]}" \
+      "${CONTAINER_RESTART_NAMES[index]}" "${CONTAINER_RESTART_MAXS[index]}" \
+      "${CONTAINER_WAS_RUNNING[index]}" "${CONTAINER_POLICY_DISABLED[index]}" \
+      "${CONTAINER_START_STATES[index]}" "${CONTAINER_LAST_ERRORS[index]}"
+  done > "$tmp"
+  mv -fT -- "$tmp" "$CONTAINERS_FILE"
 }
 
 write_folders_file() {
-  : > "$FOLDERS_FILE"
-  local index
+  local index tmp
+  tmp="$(mktemp "${FOLDERS_FILE}.XXXXXX")"
   for index in "${!FOLDER_NAMES[@]}"; do
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$(sanitize_tsv "${FOLDER_NAMES[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_SOURCE_PATHS[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_TARGET_DATASETS[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_SIZE_BYTES[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_STATES[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_PROGRESS[$index]}")" \
-      "$(sanitize_tsv "${FOLDER_MESSAGES[$index]}")" \
-      >> "$FOLDERS_FILE"
-  done
-  chmod 0640 "$FOLDERS_FILE" >/dev/null 2>&1 || true
-  apply_owner "$FOLDERS_FILE"
+    write_tsv_row "${FOLDER_NAMES[index]}" "${FOLDER_SOURCE_PATHS[index]}" \
+      "${FOLDER_TARGET_DATASETS[index]}" "${FOLDER_SIZE_BYTES[index]}" \
+      "${FOLDER_STATES[index]}" "${FOLDER_PROGRESS[index]}" "${FOLDER_MESSAGES[index]}"
+  done > "$tmp"
+  mv -fT -- "$tmp" "$FOLDERS_FILE"
 }
 
 recalculate_overall_percent() {
+  local current_fraction=0
+  if [[ "$STATE" == complete ]]; then
+    OVERALL_PERCENT=100
+    return 0
+  fi
   if (( TOTAL_FOLDERS <= 0 )); then
     OVERALL_PERCENT=0
-    return
+    return 0
   fi
+  if (( CURRENT_FOLDER_INDEX >= 0 )) && [[ "${FOLDER_STATES[CURRENT_FOLDER_INDEX]:-}" != complete ]]; then
+    current_fraction="${FOLDER_PROGRESS[CURRENT_FOLDER_INDEX]:-0}"
+  fi
+  OVERALL_PERCENT=$(( (COMPLETED_FOLDERS * 100 + current_fraction) / TOTAL_FOLDERS ))
+  # Folder completion still leaves restart and policy checks.
+  if (( OVERALL_PERCENT >= 100 )); then OVERALL_PERCENT=99; fi
+}
 
-  local percent="$COMPLETED_FOLDERS"
-  local current_fraction=0
-  if (( CURRENT_FOLDER_INDEX >= 0 )) && [[ "${FOLDER_PROGRESS[$CURRENT_FOLDER_INDEX]:-0}" =~ ^[0-9]+$ ]]; then
-    current_fraction="${FOLDER_PROGRESS[$CURRENT_FOLDER_INDEX]}"
-  fi
-
-  OVERALL_PERCENT=$(( ((COMPLETED_FOLDERS * 100) + current_fraction) / TOTAL_FOLDERS ))
-  if (( OVERALL_PERCENT > 100 )); then
-    OVERALL_PERCENT=100
-  fi
+write_status_value() {
+  local value="$2"
+  value="${value//$'\n'/ }"
+  value="${value//$'\r'/ }"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s="%s"\n' "$1" "$value"
 }
 
 write_status_file() {
+  local tmp
   UPDATED_EPOCH="$(date +%s)"
   recalculate_overall_percent
-  local status_tmp="${STATUS_FILE}.tmp.$$"
-  cat > "$status_tmp" <<EOF
-DATASET="$(kv_escape "$ACTIVE_DATASET")"
-MOUNTPOINT="$(kv_escape "$ACTIVE_MOUNTPOINT")"
-STATE="$(kv_escape "$STATE")"
-MESSAGE="$(kv_escape "$MESSAGE")"
-CURRENT_STEP="$(kv_escape "$CURRENT_STEP")"
-CURRENT_FOLDER="$(kv_escape "$CURRENT_FOLDER")"
-CURRENT_FOLDER_PERCENT="$(kv_escape "$CURRENT_FOLDER_PERCENT")"
-OVERALL_PERCENT="$(kv_escape "$OVERALL_PERCENT")"
-TOTAL_FOLDERS="$(kv_escape "$TOTAL_FOLDERS")"
-COMPLETED_FOLDERS="$(kv_escape "$COMPLETED_FOLDERS")"
-WAITING_FOR_SPACE="$(kv_escape "$WAITING_FOR_SPACE")"
-WAITING_LABEL="$(kv_escape "$WAITING_LABEL")"
-WAITING_REQUIRED_BYTES="$(kv_escape "$WAITING_REQUIRED_BYTES")"
-WAITING_AVAILABLE_BYTES="$(kv_escape "$WAITING_AVAILABLE_BYTES")"
-PID="$(kv_escape "$PID")"
-STARTED_EPOCH="$(kv_escape "$STARTED_EPOCH")"
-UPDATED_EPOCH="$(kv_escape "$UPDATED_EPOCH")"
-ENDED_EPOCH="$(kv_escape "$ENDED_EPOCH")"
-LAST_ERROR="$(kv_escape "$LAST_ERROR")"
-LOG_FILE="$(kv_escape "$LOG_FILE")"
-EOF
-  mv "$status_tmp" "$STATUS_FILE"
-  chmod 0640 "$STATUS_FILE" >/dev/null 2>&1 || true
-  apply_owner "$STATUS_FILE"
   write_folders_file
   write_containers_file
+  tmp="$(mktemp "${STATUS_FILE}.XXXXXX")"
+  {
+    write_status_value DATASET "$ACTIVE_DATASET"
+    write_status_value MOUNTPOINT "$ACTIVE_MOUNTPOINT"
+    write_status_value STATE "$STATE"
+    write_status_value MESSAGE "$MESSAGE"
+    write_status_value CURRENT_STEP "$CURRENT_STEP"
+    write_status_value CURRENT_FOLDER "$CURRENT_FOLDER"
+    write_status_value CURRENT_FOLDER_PERCENT "$CURRENT_FOLDER_PERCENT"
+    write_status_value OVERALL_PERCENT "$OVERALL_PERCENT"
+    write_status_value TOTAL_FOLDERS "$TOTAL_FOLDERS"
+    write_status_value COMPLETED_FOLDERS "$COMPLETED_FOLDERS"
+    write_status_value WAITING_FOR_SPACE "$WAITING_FOR_SPACE"
+    write_status_value WAITING_LABEL "$WAITING_LABEL"
+    write_status_value WAITING_REQUIRED_BYTES "$WAITING_REQUIRED_BYTES"
+    write_status_value WAITING_AVAILABLE_BYTES "$WAITING_AVAILABLE_BYTES"
+    write_status_value PID "$PID"
+    write_status_value STARTED_EPOCH "$STARTED_EPOCH"
+    write_status_value UPDATED_EPOCH "$UPDATED_EPOCH"
+    write_status_value ENDED_EPOCH "$ENDED_EPOCH"
+    write_status_value LAST_ERROR "$LAST_ERROR"
+    write_status_value LOG_FILE "$LOG_FILE"
+  } > "$tmp"
+  mv -fT -- "$tmp" "$STATUS_FILE"
 }
 
 write_recovery_state() {
-  [[ -n "$RECOVERY_PHASE" ]] || return 0
-  local recovery_tmp="${RECOVERY_STATE_FILE}.tmp.$$"
-  mkdir -p "$(dirname "$RECOVERY_STATE_FILE")" || return 1
-  cat > "$recovery_tmp" <<EOF
-RECOVERY_VERSION="2"
-RECOVERY_DATASET_GUID="$(kv_escape "$RECOVERY_DATASET_GUID")"
-RECOVERY_TARGET_GUID="$(kv_escape "$RECOVERY_TARGET_GUID")"
-RECOVERY_PHASE="$(kv_escape "$RECOVERY_PHASE")"
-RECOVERY_FOLDER_INDEX="$(kv_escape "$RECOVERY_FOLDER_INDEX")"
-RECOVERY_SOURCE_PATH="$(kv_escape "$RECOVERY_SOURCE_PATH")"
-RECOVERY_TEMP_PATH="$(kv_escape "$RECOVERY_TEMP_PATH")"
-RECOVERY_TARGET_DATASET="$(kv_escape "$RECOVERY_TARGET_DATASET")"
-RECOVERY_BATCH_CONTAINERS="$(kv_escape "$RECOVERY_BATCH_CONTAINERS")"
-DATASET="$(kv_escape "$ACTIVE_DATASET")"
-STARTED_EPOCH="$(kv_escape "$STARTED_EPOCH")"
-EOF
-  # Only restoration identities and policies, never progress or display history.
-  declare -p CONTAINER_IDS CONTAINER_NAMES CONTAINER_RESTART_NAMES CONTAINER_RESTART_MAXS \
-    CONTAINER_WAS_RUNNING CONTAINER_POLICY_DISABLED CONTAINER_NETWORK_MODES \
-    CONTAINER_DEPENDENCY_REFS CONTAINER_DEPENDENCY_INDEXES | sed 's/^declare -a /declare -ga /' >> "$recovery_tmp"
-  sync -f "$recovery_tmp" || return 1
-  mv -f "$recovery_tmp" "$RECOVERY_STATE_FILE" || return 1
-  sync -f "$(dirname "$RECOVERY_STATE_FILE")" || return 1
-  chmod 0640 "$RECOVERY_STATE_FILE" >/dev/null 2>&1 || true
-  apply_owner "$RECOVERY_STATE_FILE"
+  local index
+  {
+    printf '%s\0' "$ACTIVE_DATASET" "$RECOVERY_DATASET_GUID" "$ACTIVE_MOUNTPOINT" "$RECOVERY_PHASE" \
+      "$RECOVERY_FOLDER_INDEX" "$RECOVERY_SOURCE_PATH" "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE" \
+      "$RECOVERY_TARGET_DATASET" "$RECOVERY_TARGET_GUID" "$STARTED_EPOCH" "$RECOVERY_BATCH_CONTAINERS"
+    for index in "${!CONTAINER_IDS[@]}"; do
+      printf '%s\0' "${CONTAINER_IDS[index]}" "${CONTAINER_NAMES[index]}" "${CONTAINER_RESTART_NAMES[index]}" \
+        "${CONTAINER_RESTART_MAXS[index]}" "${CONTAINER_POLICY_DISABLED[index]}" "${CONTAINER_DEPENDENCY_INDEXES[index]}"
+    done
+  } | php "$PHP_DIR/migration-checkpoint.php" write "$RECOVERY_STATE_FILE"
+  sync -f "$(dirname "$RECOVERY_STATE_FILE")"
 }
 
 clear_recovery_state() {
+  if [[ -e "$RECOVERY_STATE_FILE" ]]; then
+    rm -f -- "$RECOVERY_STATE_FILE"
+    sync -f "$(dirname "$RECOVERY_STATE_FILE")"
+  fi
   RECOVERY_PHASE=""
+  RECOVERY_BATCH_CONTAINERS=""
+}
+
+container_checkpoint() {
+  RECOVERY_PHASE=containers
   RECOVERY_FOLDER_INDEX=-1
   RECOVERY_SOURCE_PATH=""
   RECOVERY_TEMP_PATH=""
   RECOVERY_TARGET_DATASET=""
-  RECOVERY_BATCH_CONTAINERS=""
-  if [[ -e "$RECOVERY_STATE_FILE" ]]; then
-    rm -f -- "$RECOVERY_STATE_FILE" || return 1
-    sync -f "$(dirname "$RECOVERY_STATE_FILE")" || return 1
-  fi
-}
-
-load_tsv_state_for_recovery() {
-  local line index name source_path target_ds size state progress message
-  FOLDER_NAMES=()
-  FOLDER_SOURCE_PATHS=()
-  FOLDER_TARGET_DATASETS=()
-  FOLDER_SIZE_BYTES=()
-  FOLDER_STATES=()
-  FOLDER_PROGRESS=()
-  FOLDER_MESSAGES=()
-  FOLDER_CONTAINER_INDEXES=()
-  FOLDER_INDEX_BY_NAME=()
-  if [[ -r "$FOLDERS_FILE" ]]; then
-    while IFS=$'\t' read -r name source_path target_ds size state progress message; do
-      [[ -n "${name:-}" ]] || continue
-      index="${#FOLDER_NAMES[@]}"
-      FOLDER_NAMES+=("$name")
-      FOLDER_SOURCE_PATHS+=("$source_path")
-      FOLDER_TARGET_DATASETS+=("$target_ds")
-      FOLDER_SIZE_BYTES+=("$size")
-      FOLDER_STATES+=("${state:-queued}")
-      FOLDER_PROGRESS+=("${progress:-0}")
-      FOLDER_MESSAGES+=("${message:-Queued for migration.}")
-      FOLDER_CONTAINER_INDEXES+=("")
-      FOLDER_INDEX_BY_NAME["$name"]="$index"
-    done < "$FOLDERS_FILE"
-  fi
-  TOTAL_FOLDERS="${#FOLDER_NAMES[@]}"
-
-  CONTAINER_IDS=()
-  CONTAINER_NAMES=()
-  CONTAINER_RESTART_NAMES=()
-  CONTAINER_RESTART_MAXS=()
-  CONTAINER_NETWORK_MODES=()
-  CONTAINER_FOLDER_INDEXES=()
-  CONTAINER_DEPENDENCY_REFS=()
-  CONTAINER_DEPENDENCY_INDEXES=()
-  CONTAINER_WAS_RUNNING=()
-  CONTAINER_CURRENTLY_RUNNING=()
-  CONTAINER_POLICY_DISABLED=()
-  CONTAINER_START_STATES=()
-  CONTAINER_LAST_ERRORS=()
-  CONTAINER_INDEX_BY_NAME=()
-  CONTAINER_INDEX_BY_ID=()
-  if [[ -r "$CONTAINERS_FILE" ]]; then
-    local id cname policy max was_running policy_disabled start_state last_error container_index
-    while IFS=$'\t' read -r id cname policy max was_running policy_disabled start_state last_error; do
-      [[ -n "${id:-}" ]] || continue
-      container_index="${#CONTAINER_IDS[@]}"
-      CONTAINER_IDS+=("$id")
-      CONTAINER_NAMES+=("$cname")
-      CONTAINER_RESTART_NAMES+=("${policy:-no}")
-      CONTAINER_RESTART_MAXS+=("${max:-0}")
-      CONTAINER_NETWORK_MODES+=("default")
-      CONTAINER_FOLDER_INDEXES+=("")
-      CONTAINER_DEPENDENCY_REFS+=("")
-      CONTAINER_DEPENDENCY_INDEXES+=("")
-      CONTAINER_WAS_RUNNING+=("${was_running:-1}")
-      CONTAINER_CURRENTLY_RUNNING+=("1")
-      CONTAINER_POLICY_DISABLED+=("${policy_disabled:-0}")
-      CONTAINER_START_STATES+=("${start_state:-recovery_pending}")
-      CONTAINER_LAST_ERRORS+=("${last_error:-}")
-      CONTAINER_INDEX_BY_NAME["$cname"]="$container_index"
-      CONTAINER_INDEX_BY_ID["$id"]="$container_index"
-    done < "$CONTAINERS_FILE"
-  fi
+  RECOVERY_TARGET_GUID=""
+  RECOVERY_INODE=""
+  write_recovery_state
 }
 
 load_recovery_state() {
-  [[ -r "$RECOVERY_STATE_FILE" ]] || return 1
-  # shellcheck source=/dev/null
-  source "$RECOVERY_STATE_FILE"
-  ACTIVE_DATASET="${DATASET:-$ACTIVE_DATASET}"
-  RECOVERY_BATCH_CONTAINERS="$(normalize_word_list "${RECOVERY_BATCH_CONTAINERS:-}")"
-  if [[ "${RECOVERY_VERSION:-1}" == 2 ]]; then
-    local index
-    for index in "${!CONTAINER_IDS[@]}"; do
-      CONTAINER_CURRENTLY_RUNNING[index]="0"
-      if container_is_running_by_id "${CONTAINER_IDS[index]}"; then CONTAINER_CURRENTLY_RUNNING[index]="1"; fi
-      CONTAINER_START_STATES[index]="recovery_pending"
-      CONTAINER_LAST_ERRORS[index]=""
-      CONTAINER_FOLDER_INDEXES[index]=""
-      CONTAINER_INDEX_BY_NAME["${CONTAINER_NAMES[index]}"]="$index"
-      CONTAINER_INDEX_BY_ID["${CONTAINER_IDS[index]}"]="$index"
-    done
-  else
-    # Installed legacy checkpoints retain their companion recovery inputs.
-    local runtime_folders="$FOLDERS_FILE" runtime_containers="$CONTAINERS_FILE"
-    FOLDERS_FILE="$RECOVERY_ROOT/folders.tsv"
-    CONTAINERS_FILE="$RECOVERY_ROOT/containers.tsv"
-    load_tsv_state_for_recovery
-    FOLDERS_FILE="$runtime_folders"; CONTAINERS_FILE="$runtime_containers"
-  fi
-  return 0
+  local i
+  local -a fields
+  php "$PHP_DIR/migration-checkpoint.php" read "$RECOVERY_STATE_FILE" > "$WORK/checkpoint" ||
+    die "Legacy, insecure or invalid checkpoint. Preserve both copies and review manually."
+  mapfile -d '' -t fields < "$WORK/checkpoint"
+  ACTIVE_DATASET="${fields[0]}"
+  RECOVERY_DATASET_GUID="${fields[1]}"
+  ACTIVE_MOUNTPOINT="${fields[2]}"
+  RECOVERY_PHASE="${fields[3]}"
+  RECOVERY_FOLDER_INDEX="${fields[4]}"
+  RECOVERY_SOURCE_PATH="${fields[5]}"
+  RECOVERY_TEMP_PATH="${fields[6]}"
+  RECOVERY_INODE="${fields[7]}"
+  RECOVERY_TARGET_DATASET="${fields[8]}"
+  RECOVERY_TARGET_GUID="${fields[9]}"
+  STARTED_EPOCH="${fields[10]}"
+  RECOVERY_BATCH_CONTAINERS="${fields[11]}"
+  for ((i=12; i<${#fields[@]}; i+=6)); do
+    CONTAINER_IDS+=("${fields[i]}")
+    CONTAINER_NAMES+=("${fields[i+1]}")
+    CONTAINER_RESTART_NAMES+=("${fields[i+2]}")
+    CONTAINER_RESTART_MAXS+=("${fields[i+3]}")
+    CONTAINER_POLICY_DISABLED+=("${fields[i+4]}")
+    CONTAINER_DEPENDENCY_INDEXES+=("${fields[i+5]}")
+    CONTAINER_WAS_RUNNING+=(1)
+    CONTAINER_CURRENTLY_RUNNING+=(0)
+    CONTAINER_START_STATES+=(recovery_pending)
+    CONTAINER_LAST_ERRORS+=("")
+  done
 }
 
 set_status() {
@@ -440,6 +358,10 @@ folder_set() {
   if (( index == CURRENT_FOLDER_INDEX )); then
     CURRENT_FOLDER="${FOLDER_NAMES[index]}"
     CURRENT_FOLDER_PERCENT="$progress"
+    STATE=migrating
+    CURRENT_STEP="$state"
+    if [[ "$state" == complete ]]; then CURRENT_STEP=folder_complete; fi
+    MESSAGE="$message"
   fi
   write_status_file
 }
@@ -448,14 +370,14 @@ die() {
   LAST_ERROR="$1"
   log "FATAL: $LAST_ERROR"
   EXIT_CODE=1
-  return 1
+  exit 1
 }
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
-for cmd in zfs rsync find sha256sum sort cmp awk sed flock sync mv rm readlink stat du wc grep sleep date dirname basename touch docker shutdown cat chown chmod ps dd; do
+for cmd in zfs php findmnt mktemp rsync find xargs sha256sum sort cmp awk flock sync mv rm readlink stat du grep sleep date dirname docker cat chmod ps tee cut; do
   require_cmd "$cmd"
 done
 
@@ -478,15 +400,15 @@ extract_status_value() {
 get_unraid_array_status() {
   local mdcmd_bin
   if mdcmd_bin="$(find_mdcmd 2>/dev/null)"; then
-    "$mdcmd_bin" status
+    "$mdcmd_bin" status || return 1
     return 0
   fi
   if [[ -r /proc/mdcmd ]]; then
-    cat /proc/mdcmd
+    cat /proc/mdcmd || return 1
     return 0
   fi
   if [[ -r /var/local/emhttp/var.ini ]]; then
-    cat /var/local/emhttp/var.ini
+    cat /var/local/emhttp/var.ini || return 1
     return 0
   fi
   return 1
@@ -494,7 +416,7 @@ get_unraid_array_status() {
 
 parity_sync_in_progress() {
   local status_text mdresync mdaction mdstat_line
-  status_text="$(get_unraid_array_status 2>/dev/null || true)"
+  if ! status_text="$(get_unraid_array_status 2>/dev/null)"; then status_text=""; fi
   if [[ -n "$status_text" ]]; then
     mdresync="$(printf '%s\n' "$status_text" | extract_status_value "mdResync")"
     mdaction="$(printf '%s\n' "$status_text" | extract_status_value "mdResyncAction")"
@@ -531,24 +453,20 @@ mover_is_running() {
       fi
     fi
   fi
+  ps -eo pid=,args= > "$WORK/processes" || die "Cannot verify mover status."
   while IFS= read -r line; do
     IFS=' ' read -r pid args <<< "$line"
     if [[ -n "$args" ]] && mover_process_matches "$args"; then
       log "Detected running mover via process list: pid=$pid args=$args"
       return 0
     fi
-  done < <(ps -eo pid=,args= 2>/dev/null)
+  done < "$WORK/processes"
   return 1
 }
 
 dataset_exists() {
   local ds="$1"
   zfs list -H -o name "$ds" >/dev/null 2>&1
-}
-
-dataset_mounted_at_path() {
-  local path="$1"
-  zfs list -H -t filesystem -o name,mountpoint 2>/dev/null | awk -F '\t' -v target="$path" '$2 == target { print $1; exit }'
 }
 
 get_pool_name() {
@@ -561,7 +479,7 @@ get_pool_available_bytes() {
 
 get_directory_used_bytes() {
   local dir="$1"
-  du -skx -- "$dir" | awk '{print $1 * 1024}'
+  du -skx -- "$dir" | awk '{printf "%.0f\n", $1 * 1024}'
 }
 
 calculate_required_free_bytes() {
@@ -605,7 +523,7 @@ preflight_space_for_folder() {
   local source_bytes="${FOLDER_SIZE_BYTES[$folder_index]:-0}"
   local required_bytes
 
-  if [[ ! "$source_bytes" =~ ^[0-9]+$ ]] || (( source_bytes <= 0 )); then
+  if [[ ! "$source_bytes" =~ ^[0-9]+$ ]] || (( source_bytes <= 0 )) || [[ -n "$CURRENT_FOLDER" ]]; then
     source_bytes="$(get_directory_used_bytes "${FOLDER_SOURCE_PATHS[$folder_index]}")"
     [[ "$source_bytes" =~ ^[0-9]+$ ]] || die "Could not determine source size for '${FOLDER_SOURCE_PATHS[$folder_index]}'"
     FOLDER_SIZE_BYTES[folder_index]="$source_bytes"
@@ -621,6 +539,11 @@ wait_for_resume_space() {
   local label="$1"
   local folder_index="$2"
   local avail
+  # rsync code 11 covers all file I/O failures. A retry is justified only
+  # after independently measuring low capacity, never in a busy loop.
+  avail="$(get_pool_available_bytes)"
+  [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < ABSOLUTE_SAFETY_MARGIN )) ||
+    die "Rsync reported a file I/O error without confirmed low space. Preserved source retained."
   while true; do
     avail="$(get_pool_available_bytes)"
     [[ "$avail" =~ ^[0-9]+$ ]] || die "Unable to read available space from ZFS pool $(get_pool_name)"
@@ -637,301 +560,136 @@ wait_for_resume_space() {
   done
 }
 
-socket_path_is_active() {
-  local socket_path="$1"
-  if command -v ss >/dev/null 2>&1; then
-    ss -xanH 2>/dev/null | awk -v target="$socket_path" '$NF == target { found=1 } END { exit found ? 0 : 1 }'
-    return $?
-  fi
-  if command -v netstat >/dev/null 2>&1; then
-    netstat -xan 2>/dev/null | awk -v target="$socket_path" '$NF == target { found=1 } END { exit found ? 0 : 1 }'
-    return $?
-  fi
-  return 1
-}
-
-prepare_sockets_for_migration() {
-  local dir="$1"
-  local socket_path active_found=0 removed_any=0
-  while IFS= read -r -d '' socket_path; do
-    if socket_path_is_active "$socket_path"; then
-      if (( active_found == 0 )); then
-        log "Active socket files are still present under '$dir':"
-        active_found=1
-      fi
-      log "$socket_path"
-      continue
-    fi
-    log "Removing stale socket file: $socket_path"
-    rm -f -- "$socket_path"
-    removed_any=1
-  done < <(find "$dir" -xdev -type s -print0 2>/dev/null)
-
-  if (( removed_any == 1 )); then
-    log "Removed stale socket files under '$dir'."
-  fi
-
-  if (( active_found == 1 )); then
-    return 1
-  fi
-  return 0
-}
-
 assert_no_nested_mounts() {
-  local dir="$1"
-  local root_dev offender
-  root_dev="$(stat -c '%d' "$dir")"
-  offender="$({ find "$dir" -mindepth 1 -type d -exec stat --printf '%d\t%n\0' -- {} + 2>/dev/null || true; } | awk -v RS='\0' -F '\t' -v root_dev="$root_dev" '$1 != root_dev { print $2; exit }')"
-  if [[ -n "$offender" ]]; then
-    die "Nested mount or child dataset detected under '$dir': $offender"
-  fi
+  local path="$1"
+  # Decode procfs escapes with PHP to include bind mounts on the same device.
+  php -r '
+    $lines=file("/proc/self/mountinfo",FILE_IGNORE_NEW_LINES);
+    if (!$lines) exit(1);
+    foreach ($lines as $line) {
+      $mount=stripcslashes(explode(" ",$line)[4]);
+      if(str_starts_with($mount,$argv[1]."/")) exit(1);
+    }' "$path" || die "Cannot exclude nested mounts under $path."
 }
 
 assert_path_is_mountpoint_for_dataset() {
-  local ds="$1"
-  local expected_path="$2"
-  local actual_mountpoint mounted
-  actual_mountpoint="$(zfs get -H -o value mountpoint "$ds")"
-  [[ "$actual_mountpoint" == "$expected_path" ]] || die "Dataset '$ds' mountpoint mismatch. Expected '$expected_path', got '$actual_mountpoint'"
-  [[ -d "$expected_path" ]] || die "Mountpoint directory missing for dataset '$ds': $expected_path"
+  local ds="$1" expected_path="$2" guid="$3" actual resolved mount mounted source
+  resolved="$(readlink -e -- "$expected_path")"
+  [[ -d "$expected_path" && "$resolved" == "$expected_path" ]] || die "Unsafe mount path for $ds."
+  actual="$(zfs get -H -p -o value guid "$ds")"
+  [[ -n "$guid" && "$actual" == "$guid" ]] || die "Dataset identity changed for $ds."
+  mount="$(zfs get -H -o value mountpoint "$ds")"
   mounted="$(zfs get -H -o value mounted "$ds")"
-  [[ "$mounted" == "yes" ]] || die "Dataset '$ds' has correct mountpoint property but is not currently mounted."
+  [[ "$mount" == "$expected_path" && "$mounted" == yes ]] || die "Dataset mount changed for $ds."
+  source="$(findmnt -rn -o SOURCE -M "$expected_path" -t zfs)"
+  [[ "$source" == "$ds" ]] || die "Cannot confirm the mounted ZFS filesystem for $ds."
 }
 
-verify_destination_is_empty() {
-  local path="$1"
-  if find "$path" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-    die "Destination path is not empty: $path"
-  fi
+assert_parent() {
+  assert_path_is_mountpoint_for_dataset "$ACTIVE_DATASET" "$ACTIVE_MOUNTPOINT" "$RECOVERY_DATASET_GUID"
 }
 
-generate_file_manifest() {
-  local root="$1"
-  (
-    cd "$root"
-    find . -xdev -type f -print0 | sort -z | while IFS= read -r -d '' f; do
-      sha256sum -z -- "$f"
-    done
-  )
+assert_source() {
+  local path="$1" inode="$2" identity device
+  device="$(stat -c '%d' -- "$ACTIVE_MOUNTPOINT")"
+  identity="$(stat -c '%d:%i' -- "$path")"
+  [[ ! -L "$path" && -d "$path" && "$identity" == "$device:$inode" ]] || die "Preserved folder identity changed. Review manually."
+  assert_no_nested_mounts "$path"
 }
 
-generate_symlink_manifest() {
-  local root="$1"
-  (
-    cd "$root"
-    find . -xdev -type l -print0 | sort -z | while IFS= read -r -d '' lnk; do
-      printf '%s\0%s\0' "$lnk" "$(readlink -- "$lnk")"
-    done
-  )
+assert_target() {
+  assert_parent
+  assert_path_is_mountpoint_for_dataset "$RECOVERY_TARGET_DATASET" "$RECOVERY_SOURCE_PATH" "$RECOVERY_TARGET_GUID"
+  assert_no_nested_mounts "$RECOVERY_SOURCE_PATH"
+  local inventory
+  inventory="$(zfs list -H -r -o name -t filesystem,volume "$RECOVERY_TARGET_DATASET")"
+  [[ "$inventory" == "$RECOVERY_TARGET_DATASET" ]] || die "Target inventory changed during migration."
 }
 
-compare_manifests() {
-  local src="$1"
-  local dst="$2"
-  cmp -s <(generate_file_manifest "$src") <(generate_file_manifest "$dst") || die "Regular file SHA-256 manifest mismatch between '$src' and '$dst'"
-  cmp -s <(generate_symlink_manifest "$src") <(generate_symlink_manifest "$dst") || die "Symlink manifest mismatch between '$src' and '$dst'"
+assert_quiet() {
+  ensure_batch_containers_stopped "$RECOVERY_BATCH_CONTAINERS"
+  php "$PHP_DIR/migration-plan.php" --check-writers "$RECOVERY_SOURCE_PATH" "$RECOVERY_TEMP_PATH"
 }
 
-compare_counts() {
-  local src="$1"
-  local dst="$2"
-  local src_files dst_files src_dirs dst_dirs src_links dst_links
-  src_files="$(find "$src" -xdev -type f | wc -l)"
-  dst_files="$(find "$dst" -xdev -type f | wc -l)"
-  [[ "$src_files" == "$dst_files" ]] || die "Regular file count mismatch: source=$src_files dest=$dst_files"
-  src_dirs="$(find "$src" -xdev -type d | wc -l)"
-  dst_dirs="$(find "$dst" -xdev -type d | wc -l)"
-  [[ "$src_dirs" == "$dst_dirs" ]] || die "Directory count mismatch: source=$src_dirs dest=$dst_dirs"
-  src_links="$(find "$src" -xdev -type l | wc -l)"
-  dst_links="$(find "$dst" -xdev -type l | wc -l)"
-  [[ "$src_links" == "$dst_links" ]] || die "Symlink count mismatch: source=$src_links dest=$dst_links"
+generate_manifest() (
+  cd -- "$1"
+  find . -xdev -printf '%y %p\0' | LC_ALL=C sort -z | sha256sum
+  find . -xdev -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -z -- | sha256sum
+  find . -xdev -type l -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' link; do
+    printf '%s\0' "$link"
+    readlink -z -- "$link"
+  done | sha256sum
+)
+
+# Check inode and status-change times across verification and both durable
+# checkpoint writes. Access times can change simply from reading the files.
+tree_stamp() (
+  cd -- "$1"
+  find . -xdev -printf '%D:%i %C@ %T@ %s %y %p\0' | LC_ALL=C sort -z | sha256sum
+)
+
+# Verification output is data. Never infer a process exit code from a filename.
+verify_and_finalize() {
+  assert_target
+  assert_source "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE"
+  assert_quiet
+  sync -f "$RECOVERY_SOURCE_PATH"
+  tree_stamp "$RECOVERY_TEMP_PATH" > "$WORK/source.before"
+  tree_stamp "$RECOVERY_SOURCE_PATH" > "$WORK/destination.before"
+  rsync -aHAXcnx --delete --numeric-ids --itemize-changes "$RECOVERY_TEMP_PATH/" "$RECOVERY_SOURCE_PATH/" > "$WORK/differences" ||
+    die "Rsync checksum verification failed. Preserved source retained."
+  [[ ! -s "$WORK/differences" ]] || die "Destination differs from the preserved source. Inspect both copies."
+  generate_manifest "$RECOVERY_TEMP_PATH" > "$WORK/source"
+  generate_manifest "$RECOVERY_SOURCE_PATH" > "$WORK/destination"
+  cmp -s "$WORK/source" "$WORK/destination" || die "File, symlink or directory manifest mismatch. Both copies retained."
+  RECOVERY_PHASE=verified
+  write_recovery_state
+  RECOVERY_PHASE=finalizing
+  write_recovery_state
+  assert_quiet
+  assert_target
+  assert_source "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE"
+  tree_stamp "$RECOVERY_SOURCE_PATH" > "$WORK/destination.after"
+  tree_stamp "$RECOVERY_TEMP_PATH" > "$WORK/source.after"
+  cmp -s "$WORK/destination.before" "$WORK/destination.after" || die "Destination changed during verification. Both copies retained."
+  cmp -s "$WORK/source.before" "$WORK/source.after" || die "Source changed during verification. Both copies retained."
+  rm -rf --one-file-system -- "$RECOVERY_TEMP_PATH"
+  sync -f "$ACTIVE_MOUNTPOINT"
+  container_checkpoint
 }
 
 rsync_copy_with_progress() {
-  local src="$1"
-  local dst="$2"
-  local folder_index="$3"
-  local line rsync_status=0 percent=0 last_error=""
-
+  local src="$1" dst="$2" folder_index="$3" percent line code
   while true; do
-    rsync_status=0
-    last_error=""
-    while IFS= read -r line; do
-      if [[ "$line" == __RSYNC_EXIT_STATUS__:* ]]; then
-        rsync_status="${line#__RSYNC_EXIT_STATUS__:}"
-        continue
-      fi
-
+    assert_quiet
+    assert_target
+    assert_source "$src" "$RECOVERY_INODE"
+    # A separate descriptor retains the producer PID even on early EOF.
+    exec {progress}< <(rsync -aHAXx --ignore-existing --numeric-ids --human-readable --info=progress2 "$src/" "$dst/" 2>&1)
+    local copy_pid=$!
+    while IFS= read -r -d $'\r' line || [[ -n "$line" ]]; do
       printf '%s\n' "$line"
-      last_error="$line"
       if [[ "$line" =~ ([0-9]{1,3})% ]]; then
-        percent="${BASH_REMATCH[1]}"
-        if (( percent > 100 )); then
-          percent=100
-        fi
-        folder_set "$folder_index" "copying" "$(( percent * 80 / 100 ))" "Copying data (${percent}%)."
+        percent=$((10#${BASH_REMATCH[1]}))
+        (( percent <= 100 )) || percent=100
+        folder_set "$folder_index" copying "$((percent * 80 / 100))" "Copying data ($percent%)."
       fi
-    done < <(
-      rsync -aHAXx --numeric-ids --human-readable --info=progress2 "$src"/ "$dst"/ 2>&1
-      printf '__RSYNC_EXIT_STATUS__:%s\n' "$?"
-    )
-
-    [[ "$rsync_status" =~ ^[0-9]+$ ]] || rsync_status=1
-    if (( rsync_status == 0 )); then
-      folder_set "$folder_index" "copy_complete" 80 "Copy finished. Starting verification."
-      return 0
-    fi
-
-    if (( rsync_status == 11 )) || [[ "$last_error" == *"No space left on device"* ]]; then
-      log "Copy hit low space for '${FOLDER_NAMES[$folder_index]}'. Waiting for more free space before retrying."
-      wait_for_resume_space "${FOLDER_NAMES[$folder_index]}" "$folder_index"
-      folder_set "$folder_index" "copying" "${FOLDER_PROGRESS[$folder_index]:-0}" "Free space recovered. Retrying copy."
-      continue
-    fi
-
-    die "Rsync copy failed for '${FOLDER_NAMES[$folder_index]}' with exit status $rsync_status. ${last_error}"
-    return 1
+    done <&"$progress"
+    exec {progress}<&-
+    code=0
+    wait "$copy_pid" || code=$?
+    if (( code == 0 )); then return 0; fi
+    if (( code != 11 )); then die "Rsync copy failed with exit status $code. Preserved source retained."; fi
+    wait_for_resume_space "${FOLDER_NAMES[folder_index]}" "$folder_index"
+    folder_set "$folder_index" copying "${FOLDER_PROGRESS[folder_index]}" "Resuming copy after waiting for space."
   done
 }
 
-rsync_verify() {
-  local src="$1"
-  local dst="$2"
-  local line had_differences=0 rsync_status=
-  while IFS= read -r line; do
-    if [[ "$line" == __RSYNC_EXIT_STATUS__:* ]]; then
-      rsync_status="${line#__RSYNC_EXIT_STATUS__:}"
-      continue
-    fi
-    if (( had_differences == 0 )); then
-      log "Rsync verification reported differences:"
-      had_differences=1
-    fi
-    printf '%s\n' "$line"
-  done < <(
-    rsync -aHAXcnx --delete --numeric-ids --itemize-changes "$src"/ "$dst"/ 2>&1
-    printf '__RSYNC_EXIT_STATUS__:%s\n' "$?"
-  )
-  [[ "$rsync_status" =~ ^[0-9]+$ ]] || die "Unable to determine rsync verification exit status"
-  (( rsync_status == 0 )) || die "Rsync checksum verification failed with exit status $rsync_status"
-  if (( had_differences == 1 )); then
-    die "Rsync checksum verification reported differences between '$src' and '$dst'"
-  fi
-}
-
-docker_daemon_is_running() {
-  docker info >/dev/null 2>&1
-}
-
-container_inspect_line() {
-  local container_id="$1"
-  docker inspect -f '{{.Id}}|{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{.HostConfig.NetworkMode}}|{{range $i, $v := .HostConfig.VolumesFrom}}{{if $i}},{{end}}{{$v}}{{end}}|{{index .Config.Labels "com.docker.compose.depends_on"}}' "$container_id" 2>/dev/null || true
-}
-
-container_mount_sources() {
-  local container_id="$1"
-  docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$container_id" 2>/dev/null || true
-}
-
-container_is_running_by_id() {
-  local container_id="$1"
-  [[ "$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null || printf 'false')" == "true" ]]
-}
-
-normalize_container_ref() {
-  local ref
-  ref="$(trim "$1")"
-  ref="${ref#/}"
-  if [[ "$ref" == "<no value>" || "$ref" == "null" ]]; then
-    printf ''
-    return 0
-  fi
-  ref="${ref%%:*}"
-  printf '%s' "$ref"
-}
-
-canonicalize_host_path() {
-  local path="$1"
-  path="$(trim "$path")"
-  [[ -n "$path" ]] || {
-    printf ''
-    return 0
-  }
-  readlink -f -- "$path" 2>/dev/null || printf '%s' "$path"
-}
-
-parse_container_dependency_refs() {
-  local network_mode="$1"
-  local volumes_from="$2"
-  local depends_label="$3"
-  local refs="" item ref
-
-  if [[ "$network_mode" == container:* ]]; then
-    ref="$(normalize_container_ref "${network_mode#container:}")"
-    refs="$(list_append_unique "$refs" "$ref")"
-  fi
-
-  IFS=',' read -r -a _volumes_from_parts <<< "$volumes_from"
-  for item in "${_volumes_from_parts[@]}"; do
-    ref="$(normalize_container_ref "$item")"
-    refs="$(list_append_unique "$refs" "$ref")"
-  done
-
-  depends_label="${depends_label//,/ }"
-  depends_label="${depends_label//[/ }"
-  depends_label="${depends_label//]/ }"
-  depends_label="${depends_label//\"/ }"
-  depends_label="${depends_label//;/ }"
-  depends_label="${depends_label//=/ }"
-  for item in $depends_label; do
-    ref="$(normalize_container_ref "$item")"
-    refs="$(list_append_unique "$refs" "$ref")"
-  done
-
-  printf '%s' "$refs"
-}
-
-folder_indexes_for_mount_source() {
-  local source="$1"
-  local rest folder_name list="" folder_index
-
-  source="$(canonicalize_host_path "$source")"
-  [[ -n "$source" ]] || {
-    printf ''
-    return 0
-  }
-
-  if [[ "$source" == "$ACTIVE_MOUNTPOINT_REAL" ]]; then
-    for folder_index in "${!FOLDER_NAMES[@]}"; do
-      list="$(list_append_unique "$list" "$folder_index")"
-    done
-    printf '%s' "$list"
-    return 0
-  fi
-
-  case "$source" in
-    "$ACTIVE_MOUNTPOINT_REAL"/*)
-      rest="${source#"$ACTIVE_MOUNTPOINT_REAL"/}"
-      folder_name="${rest%%/*}"
-      if [[ -n "${FOLDER_INDEX_BY_NAME[$folder_name]+x}" ]]; then
-        list="$(list_append_unique "$list" "${FOLDER_INDEX_BY_NAME[$folder_name]}")"
-      fi
-      ;;
-  esac
-
-  printf '%s' "$list"
-}
-
-container_folder_indexes_from_mounts() {
-  local container_id="$1"
-  local source list="" folder_indexes folder_index
-  while IFS= read -r source; do
-    folder_indexes="$(folder_indexes_for_mount_source "$source")"
-    for folder_index in $folder_indexes; do
-      list="$(list_append_unique "$list" "$folder_index")"
-    done
-  done < <(container_mount_sources "$container_id")
-  printf '%s' "$list"
+container_running() {
+  local state
+  state="$(docker inspect -f '{{.State.Running}}' "$1")"
+  [[ "$state" == true || "$state" == false ]] || die "Cannot verify Docker container state."
+  printf '%s' "$state"
 }
 
 container_has_pending_folders() {
@@ -965,42 +723,46 @@ resolve_container_dependencies() {
   done
 }
 
-record_running_containers() {
-  local running_ids=() id inspect name policy max_retry network_mode volumes_from depends_label folder_indexes dependency_refs
-  local container_index folder_index
-  mapfile -t running_ids < <(docker ps -q 2>/dev/null || true)
-  for id in "${running_ids[@]}"; do
-    [[ -n "$id" ]] || continue
-    inspect="$(container_inspect_line "$id")"
-    [[ -n "$inspect" ]] || continue
-    IFS='|' read -r id name policy max_retry network_mode volumes_from depends_label <<< "$inspect"
-
-    folder_indexes="$(container_folder_indexes_from_mounts "$id")"
-    [[ -n "$folder_indexes" ]] || continue
-
-    dependency_refs="$(parse_container_dependency_refs "$network_mode" "$volumes_from" "$depends_label")"
-    container_index="${#CONTAINER_IDS[@]}"
-    CONTAINER_IDS+=("$id")
-    CONTAINER_NAMES+=("${name#/}")
-    CONTAINER_RESTART_NAMES+=("${policy:-no}")
-    CONTAINER_RESTART_MAXS+=("${max_retry:-0}")
-    CONTAINER_NETWORK_MODES+=("${network_mode:-default}")
-    CONTAINER_FOLDER_INDEXES+=("$folder_indexes")
-    CONTAINER_DEPENDENCY_REFS+=("$dependency_refs")
-    CONTAINER_DEPENDENCY_INDEXES+=("")
-    CONTAINER_WAS_RUNNING+=("1")
-    CONTAINER_CURRENTLY_RUNNING+=("1")
-    CONTAINER_POLICY_DISABLED+=("0")
-    CONTAINER_START_STATES+=("running")
+load_reviewed_plan() {
+  local i index folder_index size_bytes
+  local -a fields
+  php "$PHP_DIR/migration-plan.php" "$ACTIVE_DATASET" "$REVIEW" > "$WORK/plan"
+  mapfile -d '' -t fields < "$WORK/plan"
+  RECOVERY_DATASET_GUID="${fields[0]}"
+  ACTIVE_MOUNTPOINT="${fields[1]}"
+  TOTAL_FOLDERS="${fields[2]}"
+  assert_parent
+  for ((i=3; i<3+4*TOTAL_FOLDERS; i+=4)); do
+    FOLDER_NAMES+=("${fields[i]}")
+    FOLDER_SOURCE_PATHS+=("${fields[i+1]}")
+    FOLDER_TARGET_DATASETS+=("${fields[i+2]}")
+    FOLDER_INODES+=("${fields[i+3]}")
+    size_bytes="$(get_directory_used_bytes "${fields[i+1]}")"
+    FOLDER_SIZE_BYTES+=("$size_bytes")
+    FOLDER_STATES+=(queued)
+    FOLDER_PROGRESS+=(0)
+    FOLDER_MESSAGES+=("Queued for migration.")
+    FOLDER_CONTAINER_INDEXES+=("")
+  done
+  for (( ; i<${#fields[@]}; i+=6)); do
+    index="${#CONTAINER_IDS[@]}"
+    CONTAINER_IDS+=("${fields[i]}")
+    CONTAINER_NAMES+=("${fields[i+1]}")
+    CONTAINER_RESTART_NAMES+=("${fields[i+2]}")
+    CONTAINER_RESTART_MAXS+=("${fields[i+3]}")
+    CONTAINER_FOLDER_INDEXES+=("${fields[i+4]}")
+    CONTAINER_DEPENDENCY_REFS+=("${fields[i+5]}")
+    CONTAINER_WAS_RUNNING+=(1)
+    CONTAINER_CURRENTLY_RUNNING+=(1)
+    CONTAINER_POLICY_DISABLED+=(0)
+    CONTAINER_START_STATES+=(running)
     CONTAINER_LAST_ERRORS+=("")
-    CONTAINER_INDEX_BY_NAME["${name#/}"]="$container_index"
-    CONTAINER_INDEX_BY_ID["$id"]="$container_index"
-
-    for folder_index in $folder_indexes; do
-      FOLDER_CONTAINER_INDEXES[folder_index]="$(list_append_unique "${FOLDER_CONTAINER_INDEXES[$folder_index]}" "$container_index")"
+    CONTAINER_INDEX_BY_NAME["${fields[i+1]}"]="$index"
+    CONTAINER_INDEX_BY_ID["${fields[i]}"]="$index"
+    for folder_index in ${fields[i+4]}; do
+      FOLDER_CONTAINER_INDEXES[folder_index]="$(list_append_unique "${FOLDER_CONTAINER_INDEXES[folder_index]}" "$index")"
     done
   done
-
   resolve_container_dependencies
   write_status_file
 }
@@ -1111,10 +873,7 @@ build_container_start_order() {
     done
 
     if (( progress == 0 )); then
-      for container_index in $remaining; do
-        order="$(list_append_unique "$order" "$container_index")"
-      done
-      break
+      die "Container dependency cycle. Resolve it before migrating."
     fi
   done
 
@@ -1155,108 +914,52 @@ build_folder_batch_order() {
   printf '%s' "$folder_order"
 }
 
-temporarily_disable_restart_policies() {
-  local target_indexes="$1"
-  local index spec
-  for index in $target_indexes; do
-    if [[ "${CONTAINER_RESTART_NAMES[$index]}" == "no" || "${CONTAINER_POLICY_DISABLED[$index]}" == "1" ]]; then
-      continue
-    fi
-    spec="$(restart_policy_spec "${CONTAINER_RESTART_NAMES[$index]}" "${CONTAINER_RESTART_MAXS[$index]}")"
-    log "Temporarily disabling restart policy for ${CONTAINER_NAMES[$index]} (was ${spec})"
-    if docker update --restart=no "${CONTAINER_IDS[$index]}" >/dev/null 2>&1; then
-      CONTAINER_POLICY_DISABLED[index]="1"
-      CONTAINER_START_STATES[index]="restart_policy_disabled"
-    else
-      CONTAINER_LAST_ERRORS[index]="Unable to disable restart policy before stop."
-    fi
-  done
-  write_status_file
-}
-
 stop_container_batch() {
-  local target_indexes="$1"
-  local start_order stop_order index
-  if ! docker_daemon_is_running; then
-    log "Docker daemon is not running. No containers need to be stopped."
-    return 0
-  fi
-
-  if [[ -z "$target_indexes" ]]; then
-    return 0
-  fi
-
-  if [[ -z "$RECOVERY_PHASE" ]]; then
-    RECOVERY_PHASE="containers"
-    RECOVERY_BATCH_CONTAINERS="$target_indexes"
-    local checkpoint_index
-    for checkpoint_index in $target_indexes; do
-      CONTAINER_POLICY_DISABLED[checkpoint_index]="1"
-    done
-    write_recovery_state || return 1
-    for checkpoint_index in $target_indexes; do
-      CONTAINER_POLICY_DISABLED[checkpoint_index]="0"
-    done
-  fi
-  temporarily_disable_restart_policies "$target_indexes"
-  set_status "stopping_containers" "stopping_containers" "Stopping only the containers used by the current migration batch."
-  NEEDS_CONTAINER_RECOVERY=1
-
+  local target_indexes="$1" start_order stop_order index running
+  docker info >/dev/null
   start_order="$(build_container_start_order "$target_indexes")"
   stop_order="$(reverse_index_list "$start_order")"
-
-  for index in $stop_order; do
-    if [[ "${CONTAINER_CURRENTLY_RUNNING[$index]}" != "1" ]]; then
-      continue
-    fi
-
-    log "Stopping container ${CONTAINER_NAMES[$index]}"
-    docker stop "${CONTAINER_IDS[$index]}" >/dev/null 2>&1 || true
-
-    while container_is_running_by_id "${CONTAINER_IDS[$index]}"; do
-      MESSAGE="Waiting for ${CONTAINER_NAMES[$index]} to stop."
-      write_status_file
-      sleep 2
+  if [[ -z "$RECOVERY_PHASE" ]]; then
+    RECOVERY_BATCH_CONTAINERS="$target_indexes"
+    for index in $target_indexes; do
+      if [[ "${CONTAINER_RESTART_NAMES[index]}" != no ]]; then CONTAINER_POLICY_DISABLED[index]=1; fi
     done
-
-    CONTAINER_CURRENTLY_RUNNING[index]="0"
-    CONTAINER_START_STATES[index]="stopped"
-    CONTAINER_LAST_ERRORS[index]=""
+    container_checkpoint
+  fi
+  NEEDS_CONTAINER_RECOVERY=1
+  set_status stopping_containers stopping_containers "Stopping the reviewed containers."
+  for index in $stop_order; do
+    if [[ "${CONTAINER_POLICY_DISABLED[index]}" == 1 ]]; then
+      docker update --restart=no "${CONTAINER_IDS[index]}" >/dev/null
+    fi
+    running="$(container_running "${CONTAINER_IDS[index]}")"
+    if [[ "$running" == true ]]; then docker stop "${CONTAINER_IDS[index]}" >/dev/null; fi
+    CONTAINER_CURRENTLY_RUNNING[index]=0
+    CONTAINER_START_STATES[index]=stopped
     write_status_file
   done
-
   ensure_batch_containers_stopped "$target_indexes"
 }
 
 ensure_batch_containers_stopped() {
-  local target_indexes="$1"
-  local index names=""
-  if ! docker_daemon_is_running; then
-    return 0
-  fi
-
-  for index in $target_indexes; do
-    if container_is_running_by_id "${CONTAINER_IDS[$index]}"; then
-      names+="${CONTAINER_NAMES[$index]}, "
-    fi
+  local index running
+  for index in $1; do
+    running="$(container_running "${CONTAINER_IDS[index]}")"
+    [[ "$running" == false ]] || die "A container restarted. Disable external watchdogs and review both copies."
   done
-
-  [[ -z "$names" ]] && return 0
-  die "A Docker container restarted during migration (${names%, }). Stop watchdogs and automatic relaunch tools before trying again."
 }
 
 restore_restart_policies() {
   local target_indexes="${1:-}"
-  local index spec
-  if [[ -z "$target_indexes" ]]; then
-    target_indexes="$(printf '%s\n' "${!CONTAINER_IDS[@]}")"
-  fi
+  local index spec observed
   for index in $target_indexes; do
     if [[ "${CONTAINER_POLICY_DISABLED[$index]}" != "1" ]]; then
       continue
     fi
     spec="$(restart_policy_spec "${CONTAINER_RESTART_NAMES[$index]}" "${CONTAINER_RESTART_MAXS[$index]}")"
-    if docker update --restart="$spec" "${CONTAINER_IDS[$index]}" >/dev/null 2>&1; then
+    if docker update --restart="$spec" "${CONTAINER_IDS[$index]}" >/dev/null &&
+      observed="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "${CONTAINER_IDS[$index]}")" &&
+      [[ "$observed" == "${CONTAINER_RESTART_NAMES[index]}:${CONTAINER_RESTART_MAXS[index]}" ]]; then
       CONTAINER_POLICY_DISABLED[index]="0"
     else
       CONTAINER_LAST_ERRORS[index]="Unable to restore restart policy ${spec}."
@@ -1269,17 +972,14 @@ start_selected_containers() {
   local target_indexes="${1:-}"
   local retry_indexes=() index start_order
   if [[ -z "$target_indexes" ]]; then
-    target_indexes=""
-    for index in "${!CONTAINER_IDS[@]}"; do
-      if [[ "${CONTAINER_WAS_RUNNING[$index]}" == "1" && "${CONTAINER_CURRENTLY_RUNNING[$index]}" != "1" ]]; then
-        target_indexes="$(list_append_unique "$target_indexes" "$index")"
-      fi
-    done
-  fi
-  if [[ -z "$target_indexes" ]]; then
-    restore_restart_policies "$target_indexes"
+    NEEDS_CONTAINER_RECOVERY=0
     return 0
   fi
+  local running
+  for index in $target_indexes; do
+    running="$(container_running "${CONTAINER_IDS[index]}")"
+    if [[ "$running" == true ]]; then CONTAINER_CURRENTLY_RUNNING[index]=1; else CONTAINER_CURRENTLY_RUNNING[index]=0; fi
+  done
 
   set_status "restarting_containers" "restarting_containers" "Starting containers for the current migration batch."
   start_order="$(build_container_start_order "$target_indexes")"
@@ -1319,282 +1019,150 @@ start_selected_containers() {
   restore_restart_policies "$target_indexes"
   NEEDS_CONTAINER_RECOVERY=0
   for index in $target_indexes; do
-    if [[ "${CONTAINER_POLICY_DISABLED[$index]}" == "1" ]] || [[ "${CONTAINER_WAS_RUNNING[$index]}" == "1" && "${CONTAINER_CURRENTLY_RUNNING[$index]}" != "1" ]]; then
+    running="$(container_running "${CONTAINER_IDS[index]}")"
+    if [[ "$running" != true || "${CONTAINER_POLICY_DISABLED[$index]}" == "1" ]] || [[ "${CONTAINER_WAS_RUNNING[$index]}" == "1" && "${CONTAINER_CURRENTLY_RUNNING[$index]}" != "1" ]]; then
       NEEDS_CONTAINER_RECOVERY=1
       break
     fi
   done
 }
 
-rollback_failed_folder() {
-  local original_path="$1"
-  local temp_path="$2"
-  local target_dataset="$3"
-  if dataset_exists "$target_dataset"; then
-    log "Destroying incomplete dataset after failure: $target_dataset"
-    zfs destroy -r "$target_dataset" >/dev/null 2>&1 || log "WARNING: Failed to destroy incomplete dataset: $target_dataset"
-  fi
-  if [[ -n "$temp_path" && -d "$temp_path" && ! -e "$original_path" ]]; then
-    log "Restoring original folder name after failure: $original_path"
-    mv -- "$temp_path" "$original_path" >/dev/null 2>&1 || log "WARNING: Failed to restore original folder name from '$temp_path' to '$original_path'"
-  fi
+create_target() {
+  local child_ds="$RECOVERY_TARGET_DATASET" first
+  assert_parent
+  assert_source "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE"
+  assert_quiet
+  [[ ! -e "$RECOVERY_SOURCE_PATH" && ! -L "$RECOVERY_SOURCE_PATH" ]] || die "A replacement appeared at the original path. Review both copies."
+  zfs create "$child_ds" || die "Creation failed. Nothing will be destroyed. Review the preserved folder."
+  RECOVERY_TARGET_GUID="$(zfs get -H -p -o value guid "$child_ds")"
+  assert_target
+  first="$(find "$RECOVERY_SOURCE_PATH" -mindepth 1 -maxdepth 1 -print -quit)"
+  [[ -z "$first" ]] || die "New destination is not empty. Inspect it before continuing."
+  # Until both checks succeed the previous checkpoint has no target GUID.
+  # On restart an occupied name then blocks replay before copying anything.
+  RECOVERY_PHASE="dataset_created"
+  write_recovery_state
 }
 
 migrate_one_directory() {
-  local folder_index="$1"
-  local protected_container_indexes="${2:-}"
-  local entry_path="${FOLDER_SOURCE_PATHS[$folder_index]}"
-  local name="${FOLDER_NAMES[$folder_index]}"
-  local child_ds="${FOLDER_TARGET_DATASETS[$folder_index]}"
-  local parent_path temp_name temp_path new_path mounted_dataset source_bytes required_bytes
-
-  CURRENT_FOLDER_INDEX="$folder_index"
-  CURRENT_FOLDER="$name"
-  CURRENT_FOLDER_PERCENT=0
-  parent_path="$(dirname "$entry_path")"
-  new_path="$entry_path"
-  temp_path=""
-
-  folder_set "$folder_index" "preparing" 2 "Preparing folder for migration."
-  ensure_batch_containers_stopped "$protected_container_indexes" || return 1
-
-  prepare_sockets_for_migration "$entry_path" || { die "Active socket files are still present under '$entry_path'. Make sure every container and watchdog is stopped before migrating."; return 1; }
-  assert_no_nested_mounts "$entry_path" || return 1
-
-  source_bytes="$(get_directory_used_bytes "$entry_path")"
-  [[ "$source_bytes" =~ ^[0-9]+$ ]] || { die "Could not determine source size for '$entry_path'"; return 1; }
-  required_bytes="$(calculate_required_free_bytes "$source_bytes")"
-  wait_for_free_space "$required_bytes" "$name" "$folder_index" || return 1
-  set_status "migrating" "renaming_source" "Preparing $name for child dataset creation."
-
-  temp_name="${name}.__migration_tmp__.$(date +%s).$$.$RANDOM"
-  temp_path="${parent_path}/${temp_name}"
-  [[ ! -e "$temp_path" ]] || { die "Temporary path already exists: $temp_path"; return 1; }
-
-  RECOVERY_TARGET_GUID=""
-  RECOVERY_PHASE="rename_intent"
+  local folder_index="$1" protected_container_indexes="$2"
+  local entry_path="${FOLDER_SOURCE_PATHS[folder_index]}" name="${FOLDER_NAMES[folder_index]}"
+  local temp_path sockets
+  temp_path="$entry_path.__migration_tmp__.$(date +%s).$$.$RANDOM"
+  folder_set "$folder_index" preparing 2 "Checking the reviewed folder."
+  preflight_space_for_folder "$folder_index"
+  assert_parent
+  RECOVERY_INODE="${FOLDER_INODES[folder_index]}"
+  assert_source "$entry_path" "$RECOVERY_INODE"
+  sockets="$(find "$entry_path" -xdev -type s -print -quit)"
+  [[ -z "$sockets" ]] || die "Socket files remain in $entry_path. Check for active writers before retrying."
+  [[ ! -e "$temp_path" && ! -L "$temp_path" ]] || die "Temporary name occupied."
+  RECOVERY_PHASE=rename_intent
   RECOVERY_FOLDER_INDEX="$folder_index"
   RECOVERY_SOURCE_PATH="$entry_path"
   RECOVERY_TEMP_PATH="$temp_path"
-  RECOVERY_TARGET_DATASET="$child_ds"
+  RECOVERY_TARGET_DATASET="${FOLDER_TARGET_DATASETS[folder_index]}"
   RECOVERY_BATCH_CONTAINERS="$protected_container_indexes"
-  write_recovery_state || return 1
-  mv -- "$entry_path" "$temp_path" || { die "Failed to rename '$entry_path' to temporary path '$temp_path'"; return 1; }
-  RECOVERY_PHASE="renamed_source"
-  write_recovery_state || return 1
-
-  wait_for_free_space "$required_bytes" "$name" "$folder_index" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-
-  log "Creating dataset: $child_ds"
-  zfs create "$child_ds" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; die "Dataset creation failed: $child_ds"; return 1; }
-  RECOVERY_TARGET_GUID="$(zfs get -H -p -o value guid "$child_ds")"
-  [[ "$RECOVERY_TARGET_GUID" =~ ^[0-9]+$ ]] || { die "Cannot record created dataset identity."; return 1; }
-  RECOVERY_PHASE="dataset_created"
+  assert_quiet
   write_recovery_state
-
-  assert_path_is_mountpoint_for_dataset "$child_ds" "$new_path" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-  verify_destination_is_empty "$new_path" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-
-  chown --reference="$temp_path" "$new_path"
-  chmod --reference="$temp_path" "$new_path"
-  touch --reference="$temp_path" "$new_path"
-
-  folder_set "$folder_index" "copying" 5 "Copying data into the new dataset."
-  rsync_copy_with_progress "$temp_path" "$new_path" "$folder_index" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-  ensure_batch_containers_stopped "$protected_container_indexes" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-  sync
-
-  folder_set "$folder_index" "verifying" 86 "Running rsync checksum verification."
-  rsync_verify "$temp_path" "$new_path" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-
-  folder_set "$folder_index" "verifying" 92 "Comparing file and symlink manifests."
-  compare_manifests "$temp_path" "$new_path" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-
-  folder_set "$folder_index" "verifying" 96 "Comparing file, directory, and symlink counts."
-  compare_counts "$temp_path" "$new_path" || { rollback_failed_folder "$entry_path" "$temp_path" "$child_ds"; return 1; }
-
-  RECOVERY_PHASE="verified"
-  write_recovery_state || return 1
-  rm -rf --one-file-system -- "$temp_path" || { die "Failed to remove temporary source directory '$temp_path' after successful verification."; return 1; }
-  RECOVERY_PHASE="containers"
-  RECOVERY_SOURCE_PATH=""; RECOVERY_TEMP_PATH=""; RECOVERY_TARGET_DATASET=""
-  write_recovery_state || return 1
+  mv -nT -- "$entry_path" "$temp_path"
+  assert_source "$temp_path" "$RECOVERY_INODE"
+  sync -f "$ACTIVE_MOUNTPOINT"
+  RECOVERY_PHASE="renamed_source"
+  write_recovery_state
+  create_target
+  folder_set "$folder_index" copying 5 "Copying files into the child dataset."
+  rsync_copy_with_progress "$temp_path" "$entry_path" "$folder_index"
+  folder_set "$folder_index" verifying 90 "Verifying checksums, manifests and metadata."
+  verify_and_finalize
   COMPLETED_FOLDERS=$((COMPLETED_FOLDERS + 1))
-  folder_set "$folder_index" "complete" 100 "Migration complete."
-  return 0
-}
-
-build_folder_plan() {
-  local parent_path child name target_ds mounted_dataset size_bytes folder_index
-  ACTIVE_MOUNTPOINT="$(zfs get -H -o value mountpoint "$ACTIVE_DATASET" 2>/dev/null | head -n 1 || true)"
-  [[ -n "$ACTIVE_MOUNTPOINT" && "$ACTIVE_MOUNTPOINT" != "legacy" && "$ACTIVE_MOUNTPOINT" != "none" ]] || die "Dataset $ACTIVE_DATASET does not have a readable mounted filesystem path."
-  [[ -d "$ACTIVE_MOUNTPOINT" ]] || die "Mountpoint $ACTIVE_MOUNTPOINT does not exist or is not a directory."
-  ACTIVE_MOUNTPOINT_REAL="$(canonicalize_host_path "$ACTIVE_MOUNTPOINT")"
-  [[ -n "$ACTIVE_MOUNTPOINT_REAL" && -d "$ACTIVE_MOUNTPOINT_REAL" ]] || die "Could not resolve a usable canonical mountpoint path for $ACTIVE_DATASET."
-
-  while IFS= read -r -d '' child; do
-    name="$(basename "$child")"
-    [[ "$name" == *".__migration_tmp__."* ]] && continue
-    [[ "$name" == "." || "$name" == ".." ]] && continue
-    [[ "$name" =~ ^[A-Za-z0-9._:+\-]+$ ]] || continue
-
-    target_ds="${ACTIVE_DATASET}/${name}"
-    dataset_exists "$target_ds" && continue
-
-    mounted_dataset="$(dataset_mounted_at_path "$child")"
-    if [[ -n "$mounted_dataset" ]]; then
-      continue
-    fi
-
-    size_bytes="$(get_directory_used_bytes "$child" 2>/dev/null || true)"
-    [[ "$size_bytes" =~ ^[0-9]+$ ]] || size_bytes=0
-
-    folder_index="${#FOLDER_NAMES[@]}"
-    FOLDER_NAMES+=("$name")
-    FOLDER_SOURCE_PATHS+=("$child")
-    FOLDER_TARGET_DATASETS+=("$target_ds")
-    FOLDER_SIZE_BYTES+=("$size_bytes")
-    FOLDER_STATES+=("queued")
-    FOLDER_PROGRESS+=("0")
-    FOLDER_MESSAGES+=("Queued for migration.")
-    FOLDER_CONTAINER_INDEXES+=("")
-    FOLDER_INDEX_BY_NAME["$name"]="$folder_index"
-  done < <(find "$ACTIVE_MOUNTPOINT" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
-
-  TOTAL_FOLDERS="${#FOLDER_NAMES[@]}"
-  write_status_file
-  if (( TOTAL_FOLDERS == 0 )); then
-    die "No eligible top-level folders were found under $ACTIVE_DATASET."
-    return 1
-  fi
-}
-
-rsync_recover_exact() {
-  local src="$1"
-  local dst="$2"
-  [[ -d "$src" ]] || die "Recovery source temp folder is missing: $src"
-  [[ -d "$dst" ]] || die "Recovery destination dataset path is missing: $dst"
-  rsync -aHAXx --delete --numeric-ids "$src"/ "$dst"/ || die "Recovery exact rsync failed from '$src' to '$dst'"
-  sync
+  folder_set "$folder_index" complete 100 "Folder verified and migrated."
 }
 
 # Use the same RAM gate namespace and sorted ancestor identities as sends,
 # deletion and Snapshot Manager. Keep descriptors open until this worker exits.
 acquire_migration_gates() {
   local root="${ZFSAS_OPS_ROOT:-/tmp/zfs-snapsync-ops}" dataset key fd
+  ensure_dir "$root"
   ensure_dir "$root/dataset-locks"
-  exec {fd}>"$root/auto-cleanup.lock" || return 1
-  chmod 0660 "$root/auto-cleanup.lock"; apply_owner "$root/auto-cleanup.lock"
-  flock -n -s "$fd" || { exec {fd}>&-; return 1; }
+  zfsas_safe_runtime_file "$root/auto-cleanup.lock" || die "Unsafe cleanup lock."
+  exec {fd}>>"$root/auto-cleanup.lock" || return 1
+  apply_owner "$root/auto-cleanup.lock"
+  flock -n -s "$fd" || { exec {fd}>&-; die "Dataset is busy with snapshot or send work. Retry after that work stops."; }
   MIGRATION_GATE_FDS=("$fd")
-  while IFS= read -r dataset; do
-    key="$(printf '%s' "$dataset" | sha256sum | cut -d' ' -f1)"
-    exec {fd}>"$root/dataset-locks/$key.lock" || return 1
-    chmod 0660 "$root/dataset-locks/$key.lock"; apply_owner "$root/dataset-locks/$key.lock"
-    flock -n -x "$fd" || { exec {fd}>&-; return 1; }
-    MIGRATION_GATE_FDS+=("$fd")
-  done < <( {
+  # The producer must complete before we can rely on full ancestor coverage.
+  {
     dataset="$ACTIVE_DATASET"
     while [[ "$dataset" == */* ]]; do printf '%s\n' "$dataset"; dataset="${dataset%/*}"; done
     printf '%s\n' "$dataset"
-  } | sort -u )
+  } | sort -u > "$WORK/gates"
+  [[ -s "$WORK/gates" ]] || die "Missing dataset lock inventory."
+  while IFS= read -r dataset; do
+    key="$(printf '%s' "$dataset" | sha256sum | cut -d' ' -f1)"
+    zfsas_safe_runtime_file "$root/dataset-locks/$key.lock" || die "Unsafe dataset lock."
+    exec {fd}>>"$root/dataset-locks/$key.lock" || return 1
+    apply_owner "$root/dataset-locks/$key.lock"
+    flock -n -x "$fd" || { exec {fd}>&-; die "Dataset is busy with snapshot or send work. Retry after that work stops."; }
+    MIGRATION_GATE_FDS+=("$fd")
+  done < "$WORK/gates"
+}
+
+restore_batch() {
+  start_selected_containers "$RECOVERY_BATCH_CONTAINERS"
+  (( NEEDS_CONTAINER_RECOVERY == 0 )) || die "Service restoration failed. Check Docker and retry recovery. The checkpoint was retained."
+  clear_recovery_state
 }
 
 run_delayed_recovery() {
-  if ! load_recovery_state; then
-    log "No pending Dataset Migrator recovery state found."
-    return 0
-  fi
-
-  acquire_migration_gates || { die "Dataset is busy with snapshot or send work. Retry recovery after that work stops."; return 1; }
-
-  if [[ "${RECOVERY_VERSION:-1}" == 2 ]]; then
-    [[ "$RECOVERY_DATASET_GUID" =~ ^[0-9]+$ && "$(zfs get -H -p -o value guid "$ACTIVE_DATASET")" == "$RECOVERY_DATASET_GUID" ]] || { die "Migration dataset identity changed; review recovery manually."; return 1; }
-    if [[ "$RECOVERY_PHASE" == verified ]] && ! dataset_exists "$RECOVERY_TARGET_DATASET"; then
-      die "Verified migration target is missing; manual recovery is required."; return 1
-    fi
-    if [[ -n "$RECOVERY_TARGET_DATASET" ]] && dataset_exists "$RECOVERY_TARGET_DATASET"; then
-      [[ "$RECOVERY_TARGET_GUID" =~ ^[0-9]+$ && "$(zfs get -H -p -o value guid "$RECOVERY_TARGET_DATASET")" == "$RECOVERY_TARGET_GUID" ]] || { die "Migration target identity is unverified; preserved source requires manual review."; return 1; }
-    fi
-  fi
-  set_status "recovering" "boot_delay" "Dataset migration recovery is pending. Waiting for containers to finish starting before stopping only the affected batch."
+  [[ -e "$RECOVERY_STATE_FILE" || -L "$RECOVERY_STATE_FILE" ]] || return 0
+  load_recovery_state
+  set_status recovering boot_delay "Waiting for Docker before checking the interrupted migration."
   sleep "$RECOVERY_BOOT_DELAY_SECONDS"
-
-  if [[ "$RECOVERY_PHASE" == containers ]] || { [[ "$RECOVERY_PHASE" == rename_intent && ! -e "$RECOVERY_TEMP_PATH" && -d "$RECOVERY_SOURCE_PATH" ]]; }; then
-    start_selected_containers "$RECOVERY_BATCH_CONTAINERS"
-    (( NEEDS_CONTAINER_RECOVERY == 0 )) || return 1
-    clear_recovery_state
-    MIGRATION_COMPLETE=1
-    set_status complete recovery_complete "Container restoration finished; review and restart migration explicitly."
-    return 0
+  acquire_migration_gates
+  assert_parent
+  if [[ "$RECOVERY_PHASE" == rename_intent && ! -e "$RECOVERY_TEMP_PATH" ]]; then
+    assert_source "$RECOVERY_SOURCE_PATH" "$RECOVERY_INODE"
+    container_checkpoint
   fi
-
-  [[ -n "$RECOVERY_TEMP_PATH" ]] || die "Recovery state is missing the preserved source temp path."
-  [[ -n "$RECOVERY_TARGET_DATASET" ]] || die "Recovery state is missing the target dataset."
-  dataset_exists "$RECOVERY_TARGET_DATASET" || zfs create "$RECOVERY_TARGET_DATASET" || die "Recovery could not create target dataset: $RECOVERY_TARGET_DATASET"
-
-  local recovery_destination
-  recovery_destination="${RECOVERY_SOURCE_PATH:-}"
-  if [[ -z "$recovery_destination" ]]; then
-    recovery_destination="$(zfs get -H -o value mountpoint "$RECOVERY_TARGET_DATASET" 2>/dev/null | head -n 1 || true)"
+  if [[ "$RECOVERY_PHASE" == finalizing ]]; then
+    assert_target
+    [[ ! -e "$RECOVERY_TEMP_PATH" && ! -L "$RECOVERY_TEMP_PATH" ]] || die "Source removal interrupted. Preserve both copies and inspect them manually."
+    container_checkpoint
   fi
-  [[ -n "$recovery_destination" ]] || die "Recovery could not determine destination path for $RECOVERY_TARGET_DATASET"
-
-  NEEDS_CONTAINER_RECOVERY=1
-  if [[ -n "$RECOVERY_BATCH_CONTAINERS" ]]; then
-    stop_container_batch "$RECOVERY_BATCH_CONTAINERS" || return 1
+  if [[ "$RECOVERY_PHASE" != containers ]]; then
+    assert_source "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE"
+    if [[ -n "$RECOVERY_TARGET_GUID" ]]; then assert_target; fi
+    if [[ -n "$RECOVERY_BATCH_CONTAINERS" ]]; then stop_container_batch "$RECOVERY_BATCH_CONTAINERS"; fi
+    if [[ -z "$RECOVERY_TARGET_GUID" ]]; then create_target; fi
+    assert_quiet
+    assert_target
+    if [[ "$RECOVERY_PHASE" == dataset_created ]]; then
+      # Fill only absent files. A conflict or extra file must survive recovery.
+      assert_source "$RECOVERY_TEMP_PATH" "$RECOVERY_INODE"
+      rsync -aHAXx --ignore-existing --numeric-ids "$RECOVERY_TEMP_PATH/" "$RECOVERY_SOURCE_PATH/" ||
+        die "Recovery copy failed. Preserved source retained."
+    fi
+    verify_and_finalize
   fi
-
-  set_status "recovering" "exact_sync" "Recovery is exact-syncing the preserved folder into the child dataset."
-  if [[ "$RECOVERY_PHASE" != verified ]]; then
-    rsync_recover_exact "$RECOVERY_TEMP_PATH" "$recovery_destination" || return 1
-    compare_manifests "$RECOVERY_TEMP_PATH" "$recovery_destination" || return 1
-    compare_counts "$RECOVERY_TEMP_PATH" "$recovery_destination" || return 1
-    RECOVERY_PHASE="verified"
-    write_recovery_state || return 1
-  fi
-  rm -rf --one-file-system -- "$RECOVERY_TEMP_PATH" || die "Recovery could not remove preserved source temp folder: $RECOVERY_TEMP_PATH"
-
-  if [[ -n "$RECOVERY_BATCH_CONTAINERS" ]]; then
-    start_selected_containers "$RECOVERY_BATCH_CONTAINERS" || true
-  fi
-  (( NEEDS_CONTAINER_RECOVERY == 0 )) || return 1
-  clear_recovery_state
-  STATE="complete"
-  CURRENT_STEP="recovery_complete"
-  MESSAGE="Dataset migration recovery finished."
+  restore_batch
   ENDED_EPOCH="$(date +%s)"
-  MIGRATION_COMPLETE=1
-  write_status_file
-  log "Dataset migration recovery finished for $ACTIVE_DATASET"
+  set_status complete recovery_complete "Interrupted batch recovered. Preview any remaining folders again."
 }
 
-# shellcheck disable=SC2329
 cleanup() {
-  local exit_code="$?"
-  if (( EXIT_CODE == 0 )) && (( exit_code != 0 )); then
-    EXIT_CODE="$exit_code"
-  fi
-
-  if (( MIGRATION_COMPLETE == 0 )) && [[ "$EXIT_CODE" -ne 0 ]]; then
-    LAST_ERROR="${LAST_ERROR:-Dataset migration stopped before completion.}"
-    if (( NEEDS_CONTAINER_RECOVERY == 1 )); then
-      log "Migration did not finish cleanly. Attempting to restart previously running containers before exiting."
-      start_selected_containers || true
-    fi
-    STATE="failed"
-    CURRENT_STEP="failed"
+  local code=$?
+  trap - EXIT
+  if (( code || EXIT_CODE )); then
+    STATE=failed
+    CURRENT_STEP=failed
+    LAST_ERROR="${LAST_ERROR:-Migration failed. Inspect the preserved files and checkpoint before retrying.}"
     MESSAGE="$LAST_ERROR"
     ENDED_EPOCH="$(date +%s)"
     write_status_file
-    exit "$EXIT_CODE"
+    code=1
   fi
-
-  if (( MIGRATION_COMPLETE == 1 )); then
-    exit 0
-  fi
-
-  exit "$EXIT_CODE"
+  rm -rf -- "$WORK"
+  exit "$code"
 }
 
 while (( $# > 0 )); do
@@ -1602,6 +1170,10 @@ while (( $# > 0 )); do
     --dataset)
       shift
       DATASET="$(trim "${1:-}")"
+      ;;
+    --review)
+      shift
+      REVIEW="$1"
       ;;
     --recover-pending)
       RUN_RECOVERY=1
@@ -1619,23 +1191,25 @@ fi
 ensure_dir "$PLUGIN_ROOT"
 ensure_dir "$LOGS_DIR"
 ensure_dir "$(dirname "$LOCK_FILE")"
-exec 9>"$LOCK_FILE"
+zfsas_safe_runtime_file "$LOCK_FILE" || die "Unsafe migration lock."
+exec 9>>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "Another dataset migration already owns the worker lock." >&2
   exit 1
 fi
 if (( RUN_RECOVERY == 0 )); then
-  if [[ -s "$RECOVERY_STATE_FILE" ]]; then
+  if [[ -e "$RECOVERY_STATE_FILE" || -L "$RECOVERY_STATE_FILE" ]]; then
     echo "A pending recovery must finish before starting a new migration." >&2
     exit 1
   fi
   rm -f -- "$STATUS_FILE" "$FOLDERS_FILE" "$CONTAINERS_FILE"
 fi
-zfsas_log_prepare_for_append "$LOG_FILE" "$LOG_ARCHIVE_FILE" 1048576 600 20 2097152 || true
+zfsas_log_prepare_for_append "$LOG_FILE" "$LOG_ARCHIVE_FILE" 1048576 600 20 2097152
 exec > >(tee -a "$LOG_FILE") 2>&1
 chmod 0640 "$LOCK_FILE" >/dev/null 2>&1 || true
 apply_owner "$LOCK_FILE"
 
+WORK="$(mktemp -d)"
 trap cleanup EXIT
 trap 'EXIT_CODE=130; exit 130' INT
 trap 'EXIT_CODE=143; exit 143' TERM
@@ -1645,81 +1219,44 @@ if (( RUN_RECOVERY == 1 )); then
   exit 0
 fi
 
-acquire_migration_gates || { die "Dataset is busy with snapshot or send work. Retry migration after that work stops."; exit 1; }
+acquire_migration_gates
 
 if parity_sync_in_progress; then
   die "A parity check or sync is currently running. Stop it before proceeding."
-  write_status_file
-  exit 1
 fi
 
 if mover_is_running; then
   die "The Unraid mover is currently running. Wait for it to finish or disable the mover schedule before proceeding."
-  write_status_file
-  exit 1
 fi
 
 if ! dataset_exists "$ACTIVE_DATASET"; then
   die "Dataset does not exist: $ACTIVE_DATASET"
-  write_status_file
-  exit 1
 fi
 
-RECOVERY_DATASET_GUID="$(zfs get -H -p -o value guid "$ACTIVE_DATASET")"
-[[ "$RECOVERY_DATASET_GUID" =~ ^[0-9]+$ ]] || { die "Cannot record migration dataset identity."; exit 1; }
-
-set_status "preparing" "planning" "Scanning the selected dataset for eligible top-level folders."
-build_folder_plan || exit 1
-
-record_running_containers
-set_status "migrating" "migrating" "Starting folder-by-folder migration."
-
+set_status preparing planning "Validating the reviewed migration plan."
+load_reviewed_plan
 while CURRENT_FOLDER_INDEX="$(next_pending_folder_index)"; do
   select_batch_for_folder "$CURRENT_FOLDER_INDEX"
-  preflight_space_for_folder "$CURRENT_FOLDER_INDEX" || exit 1
+  preflight_space_for_folder "$CURRENT_FOLDER_INDEX"
   if [[ -n "$CURRENT_BATCH_CONTAINERS" ]]; then
-    stop_container_batch "$CURRENT_BATCH_CONTAINERS" || exit 1
+    stop_container_batch "$CURRENT_BATCH_CONTAINERS"
   fi
-
-  for CURRENT_FOLDER_INDEX in $(build_folder_batch_order "$CURRENT_BATCH_FOLDERS" "$CURRENT_BATCH_CONTAINERS"); do
-    CURRENT_FOLDER="${FOLDER_NAMES[$CURRENT_FOLDER_INDEX]}"
-    CURRENT_FOLDER_PERCENT="${FOLDER_PROGRESS[$CURRENT_FOLDER_INDEX]:-0}"
-    if ! migrate_one_directory "$CURRENT_FOLDER_INDEX" "$CURRENT_BATCH_CONTAINERS"; then
-      exit 1
-    fi
+  batch_order="$(build_folder_batch_order "$CURRENT_BATCH_FOLDERS" "$CURRENT_BATCH_CONTAINERS")"
+  [[ -n "$batch_order" ]] || die "Cannot establish folder order."
+  for CURRENT_FOLDER_INDEX in $batch_order; do
+    CURRENT_FOLDER="${FOLDER_NAMES[CURRENT_FOLDER_INDEX]}"
+    migrate_one_directory "$CURRENT_FOLDER_INDEX" "$CURRENT_BATCH_CONTAINERS"
   done
-
-  if [[ -n "$CURRENT_BATCH_CONTAINERS" ]]; then
-    set_status "restarting_containers" "restarting_containers" "Starting containers back up after the current migration batch."
-    start_selected_containers "$CURRENT_BATCH_CONTAINERS" || true
-  fi
-  if (( NEEDS_CONTAINER_RECOVERY == 0 )); then clear_recovery_state; fi
+  restore_batch
 done
 
-if (( NEEDS_CONTAINER_RECOVERY == 1 )); then
-  set_status "restarting_containers" "restarting_containers" "Starting any remaining containers back up."
-  start_selected_containers || true
-fi
-
-if [[ -n "${CURRENT_BATCH_CONTAINERS:-}" ]]; then
-  CURRENT_BATCH_CONTAINERS=""
-fi
-if [[ -n "${CURRENT_BATCH_FOLDERS:-}" ]]; then
-  CURRENT_BATCH_FOLDERS=""
-fi
-
-if (( COMPLETED_FOLDERS < TOTAL_FOLDERS )); then
-  die "Dataset migration stopped before all planned folders completed."
-  exit 1
-fi
-
+(( COMPLETED_FOLDERS == TOTAL_FOLDERS )) || die "Some folders did not finish."
 STATE="complete"
 CURRENT_STEP="complete"
 MESSAGE="Dataset migration finished."
 CURRENT_FOLDER=""
 CURRENT_FOLDER_PERCENT=100
 ENDED_EPOCH="$(date +%s)"
-MIGRATION_COMPLETE=1
 write_status_file
 log "Dataset migration finished successfully for $ACTIVE_DATASET"
 exit 0

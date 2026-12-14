@@ -6,6 +6,7 @@ OPS_LIB="${ROOT_DIR}/source/usr/local/emhttp/plugins/zfs.snapsync/scripts/ops-qu
 
 # shellcheck source=/dev/null
 source "$OPS_LIB"
+source "$ROOT_DIR/tests/reliability/assertions.sh"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -48,6 +49,17 @@ assert_contains "$command" "zfs\\ receive\\ -s\\ -u" "SSH receive command must p
 assert_contains "$command" "backup/root" "SSH receive command must include destination dataset"
 assert_not_contains "$command" " -i " "SSH receive command must not include an empty identity-file argument"
 
+for SEND_SSH_PORT in 1 08 00022 65535; do
+  build_ssh_receive_command "backup/root" command || fail "Rejected decimal SSH port $SEND_SSH_PORT"
+  assert_contains "$command" "-p $((10#$SEND_SSH_PORT)) " "SSH must emit a decimal port"
+done
+for SEND_SSH_PORT in 0 65536 18446744073709551638 not-a-port; do
+  command="stale"
+  expect_rejection build_ssh_receive_command "backup/root" command
+  [[ -z "$command" ]] || fail "Invalid SSH port left a runnable command"
+done
+SEND_SSH_PORT="2222"
+
 SEND_SSH_KEY_PATH="relative/key"
 if build_ssh_receive_command "backup/root" command; then
   fail "SSH receive command must reject an invalid relative key path when one is provided"
@@ -60,33 +72,32 @@ fi
 assert_contains "$command" "-i /boot/config/plugins/zfs.snapsync/ssh/id_ed25519" "SSH receive command must include valid configured identity file"
 
 SEND_SPIPED_REMOTE_HOST="receiver.example.test"
-SEND_SPIPED_REMOTE_PORT="8023"
 SEND_SPIPED_KEY_PATH="/boot/config/plugins/zfs.snapsync/spiped/key.bin"
-spipe_command=""
-if ! build_spipe_send_command spipe_command; then
-  fail "spiped sender command should accept an absolute key path"
-fi
-assert_contains "$spipe_command" "spipe -t receiver.example.test:8023" "spiped sender command must target configured receiver"
-assert_contains "$spipe_command" "-k /boot/config/plugins/zfs.snapsync/spiped/key.bin" "spiped sender command must include valid configured key file"
+for SEND_SPIPED_REMOTE_PORT in 1 08 00022 65535; do
+  spiped_sender_settings_ready message || fail "Rejected decimal spiped port $SEND_SPIPED_REMOTE_PORT"
+done
+for SEND_SPIPED_REMOTE_PORT in 0 65536 18446744073709551638; do
+  expect_rejection spiped_sender_settings_ready message
+  assert_contains "$message" "spiped remote port is invalid" "Invalid spiped port was not diagnosed"
+done
+SEND_SPIPED_REMOTE_PORT="8023"
+SEND_SPIPED_KEY_PATH="relative/key"
+expect_rejection spiped_sender_settings_ready message
+assert_contains "$message" "spiped key path is invalid" "spiped must reject relative key paths"
+SEND_SPIPED_KEY_PATH="/boot/config/plugins/zfs.snapsync/spiped/key.bin"
+spiped_sender_settings_ready message || fail "Complete legacy spiped settings should parse"
 
-command=""
-if ! build_spipe_send_command command; then
-  fail "spiped sender command should support a caller result variable named command"
+message=""
+if send_destination_pool_actionable_for_schedule_transport "backup" "spiped" message; then
+  fail "A complete spiped configuration cannot authorize receiver access"
 fi
-assert_contains "$command" "spipe -t receiver.example.test:8023" "spiped sender command must populate a caller variable named command"
-
-command=""
-if ! build_spiped_receive_command "backup/root" command; then
-  fail "spiped receiver command should support a caller result variable named command"
-fi
-assert_contains "$command" "spiped -d" "spiped receiver command must populate a caller variable named command"
-assert_contains "$command" "zfs receive" "spiped receiver command must pipe to zfs receive"
+assert_contains "$message" "receiver readiness is not implemented" "spiped must stop before receiver access"
 
 message=""
 SEND_SPIPED_REMOTE_HOST=""
 SEND_SPIPED_REMOTE_PORT="8023"
 SEND_SPIPED_KEY_PATH="/boot/config/plugins/zfs.snapsync/spiped/key.bin"
-if send_destination_actionable_for_schedule_transport "backup/root" "spiped" message; then
+if send_destination_pool_actionable_for_schedule_transport "backup" "spiped" message; then
   fail "spiped readiness must fail when the remote receiver host is missing"
 fi
 assert_contains "$message" "spiped remote host is required" "spiped readiness should report missing sender remote host before the staged receiver guard"
@@ -95,7 +106,7 @@ message=""
 SEND_SPIPED_REMOTE_HOST="receiver.example.test"
 SEND_SPIPED_REMOTE_PORT="not-a-port"
 SEND_SPIPED_KEY_PATH="/boot/config/plugins/zfs.snapsync/spiped/key.bin"
-if send_destination_actionable_for_schedule_transport "backup/root" "spiped" message; then
+if send_destination_pool_actionable_for_schedule_transport "backup" "spiped" message; then
   fail "spiped readiness must fail when the remote receiver port is invalid"
 fi
 assert_contains "$message" "spiped remote port is invalid" "spiped readiness should report invalid sender remote port before the staged receiver guard"
@@ -104,7 +115,7 @@ message=""
 SEND_SPIPED_REMOTE_HOST="receiver.example.test"
 SEND_SPIPED_REMOTE_PORT="8023"
 SEND_SPIPED_KEY_PATH=""
-if send_destination_actionable_for_schedule_transport "backup/root" "spiped" message; then
+if send_destination_pool_actionable_for_schedule_transport "backup" "spiped" message; then
   fail "spiped readiness must fail when the key path is missing"
 fi
 assert_contains "$message" "spiped key path is required" "spiped readiness should report missing symmetric-key path before the staged receiver guard"
@@ -128,6 +139,12 @@ cat >"${tmp_bin}/ssh" <<'SSH_FAKE'
 #!/bin/bash
 remote_command="${*: -1}"
 case "$remote_command" in
+  *"zfs get -H -p -o value quota backup/data"*)
+    if [[ "${CAPACITY_FAULT:-}" == partial ]]; then printf '900000\n'; exit 1; fi
+    printf '%s\n' "${CAPACITY_QUOTA:-0}"
+    exit 0
+    ;;
+  *"zfs get -H -p -o value used backup/data"*) printf '500\n'; exit 0 ;;
   *"zfs list -H -o name -t filesystem,volume -- backup/data"*)
     printf '%s\n' "backup/data"
     exit 0
@@ -144,15 +161,15 @@ case "$remote_command" in
     printf '%s\n' "900000"
     exit 0
     ;;
-  *"zpool get -H -o value freeing backup"*)
+  *"zpool get -H -p -o value freeing backup"*)
     printf '%s\n' "0"
     exit 0
     ;;
-  *"zfs get -H -p -o value quota backup/data"*|*"zfs get -H -p -o value quota backup"*|*"zfs get -H -p -o value refquota backup/data"*)
+  *"zfs get -H -p -o value quota backup"*|*"zfs get -H -p -o value refquota backup/data"*)
     printf '%s\n' "-"
     exit 0
     ;;
-  *"zfs get -H -p -o value usedbydataset backup/data"*|*"zfs get -H -p -o value usedbydataset backup"*|*"zfs get -H -p -o value referenced backup/data"*)
+  *"zfs get -H -p -o value used backup"*|*"zfs get -H -p -o value referenced backup/data"*)
     printf '%s\n' "0"
     exit 0
     ;;
@@ -249,7 +266,7 @@ SCHEDULE_DEST_ROOT[feedfacecafe]="backup/data"
 SCHEDULE_INCLUDE_CHILDREN[feedfacecafe]="0"
 SCHEDULE_TRANSPORT[feedfacecafe]="ssh"
 SCHEDULE_PREFIX[feedfacecafe]="snapsync-send-feedfacecafe-"
-queue_schedule_retention_cleanup "feedfacecafe"
+queue_destination_retention_for_dataset "backup/data" "feedfacecafe" "snapsync-send-feedfacecafe-old" retention
 [[ -f "$DELETE_QUEUE_INBOX_FILE" ]] || fail "SSH destination retention must queue eligible remote destination checkpoint deletes"
 queued_retention="$(cat "$DELETE_QUEUE_INBOX_FILE")"
 assert_contains "$queued_retention" "backup/data@snapsync-send-feedfacecafe-ancient" "SSH destination retention must queue the oldest unprotected remote checkpoint snapshot"
@@ -259,7 +276,9 @@ rm -f "$DELETE_QUEUE_INBOX_FILE" "$PERSISTED_DELETE_QUEUE_FILE"
 clear_send_cleanup_caches
 SCHEDULE_JOB_IDS=(feedfacecafe)
 declare -A planned_reclaim=()
-queue_pool_retention_cleanup "backup" "backup/data" planned_reclaim
+queue_pool_retention_cleanup "backup" "backup/data" planned_reclaim local
+[[ ! -f "$DELETE_QUEUE_INBOX_FILE" ]] || fail "Local space pressure crossed into the SSH receiver"
+queue_pool_retention_cleanup "backup" "backup/data" planned_reclaim ssh
 [[ -f "$DELETE_QUEUE_INBOX_FILE" ]] || fail "SSH pool cleanup must queue remote destination checkpoints using the schedule transport context"
 queued_pool_retention="$(cat "$DELETE_QUEUE_INBOX_FILE")"
 assert_contains "$queued_pool_retention" "backup/data@snapsync-send-feedfacecafe-ancient" "SSH pool cleanup must queue the oldest unprotected remote checkpoint snapshot"
@@ -282,6 +301,18 @@ ssh_space_job[SEND_PLAN_DESTINATION]="backup/data"
 ssh_space_job[SPACE_REQUIRED_BYTES]="100000"
 ssh_space_path="${JOBS_DIR}/ssh-space-check.job"
 job_write "$ssh_space_path" ssh_space_job
+export CAPACITY_FAULT=partial
+if approve_send_job_space_for_launch "$ssh_space_path" "$$"; then
+  fail "Partial SSH measurements must not authorize a reservation"
+fi
+unset CAPACITY_FAULT
+[[ ! -f "$DELETE_QUEUE_INBOX_FILE" && ! -e "$(send_space_reservation_file_for_job ssh-space-check)" ]] ||
+  fail "A failed SSH capacity query started cleanup or reserved space"
+assert_contains "$(cat "$ssh_space_path")" "Unable to verify destination space" "Unknown capacity should be actionable"
+export CAPACITY_QUOTA=600
+constraints="$(emit_dataset_capacity_constraints_for_transport backup/data ssh)"
+assert_contains "$constraints" $'quota:backup/data\t100' "Quota calculation must include snapshot and descendant usage"
+unset CAPACITY_QUOTA
 if ! approve_send_job_space_for_launch "$ssh_space_path" "$$"; then
   fail "SSH send space approval must use remote destination capacity instead of local sender ZFS state"
 fi
@@ -305,12 +336,12 @@ get_dataset_active_constraints() {
   printf -v "$effective_var_name" '%s' "${delta_ref[pool:backup]:-0}"
   return 0
 }
-emit_dataset_capacity_constraints() {
+emit_dataset_capacity_constraints_for_transport() {
   local dataset="$1"
   [[ "$dataset" == "backup/data" ]] || return 1
   printf 'pool:backup\t0\n'
 }
-queue_pool_free_space_cleanup_for_target "backup" "backup/data" 1 planned_low_space_reclaim
+queue_pool_free_space_cleanup_for_target "backup" "backup/data" 1 planned_low_space_reclaim ssh
 [[ -f "$DELETE_QUEUE_INBOX_FILE" ]] || fail "SSH low-space cleanup must queue remote destination checkpoints using the schedule transport context"
 queued_low_space_cleanup="$(cat "$DELETE_QUEUE_INBOX_FILE")"
 assert_contains "$queued_low_space_cleanup" "backup/data@snapsync-send-feedfacecafe-ancient" "SSH low-space cleanup must queue the oldest eligible remote checkpoint snapshot"
@@ -321,7 +352,7 @@ assert_not_contains "$queued_low_space_cleanup" "backup/data@snapsync-send-feedf
 
 rm -f "$DELETE_QUEUE_INBOX_FILE" "$PERSISTED_DELETE_QUEUE_FILE"
 clear_send_cleanup_caches
-queue_schedule_zero_change_cleanup "feedfacecafe"
+queue_schedule_zero_change_cleanup_for_dataset "feedfacecafe" "backup/data" "snapsync-send-feedfacecafe-old"
 if [[ -f "$DELETE_QUEUE_INBOX_FILE" ]]; then
   queued_zero_change_cleanup="$(cat "$DELETE_QUEUE_INBOX_FILE")"
   assert_not_contains "$queued_zero_change_cleanup" "backup/data@manual-zero-older" "SSH zero-change cleanup must not queue remote generic zero-written snapshots that are not send-managed checkpoints"
@@ -333,10 +364,12 @@ fi
 # the pipeline must refuse before creating a destructive unverified send stream.
 cat >"${tmp_bin}/spipe" <<'SPIPE_FAKE'
 #!/bin/bash
+: >"$SPIPE_MARKER"
 echo "spipe should not be invoked while spiped transport is fail-closed" >&2
 exit 88
 SPIPE_FAKE
 chmod +x "${tmp_bin}/spipe"
+export SPIPE_MARKER="${retention_root}/spipe-called"
 spiped_send_marker="${retention_root}/spiped-snapsync-send-called"
 zfs() {
   if [[ "$1" == "send" ]]; then
@@ -380,6 +413,7 @@ if run_pipeline_with_status "spiped staged pipeline guard" "" "source/data@snaps
   fail "spiped pipelines must fail closed until receiver inventory/verification is implemented"
 fi
 [[ ! -e "$spiped_send_marker" ]] || fail "spiped fail-closed guard must stop before zfs send is invoked"
+[[ ! -e "$SPIPE_MARKER" ]] || fail "spiped readiness must stop before invoking spipe"
 
 # SSH sends must resume a saved receiver stream before selecting/restarting a
 # normal full or incremental pipeline.  The remote receive token is bound to

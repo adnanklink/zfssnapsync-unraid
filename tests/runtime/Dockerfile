@@ -7,7 +7,7 @@ RUN echo "deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-va
     && apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
     chromium=${CHROMIUM_VERSION} chromium-common=${CHROMIUM_VERSION} bash python3 perl shellcheck procps util-linux \
-    openssh-client openssh-server git strace xz-utils ca-certificates \
+    openssh-client openssh-server git strace xz-utils ca-certificates rsync \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules

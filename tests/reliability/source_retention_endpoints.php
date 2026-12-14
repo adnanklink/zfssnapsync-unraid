@@ -27,21 +27,21 @@ try{
  $query=['token'=>$start['token'],'run_id'=>$start['runId']];$ready=null;
  for($i=0;$i<200;$i++){$response=endpoint('source-retention-preview.php','GET',[],$query);check($response['ok'],json_encode($response));if($response['state']==='ready'){$ready=$response;break;}usleep(30000);}
  check($ready&&$ready['eligible']===4&&$ready['protected']===3&&$ready['unmanaged']===1,'Incorrect review: '.json_encode($ready));
- $reviewPath=zfsas_source_review_path($start['token']);check((fileperms(dirname($reviewPath))&0777)===0770 && (fileperms($reviewPath)&0777)===0660,'Web process cannot read RAM review');
+ $reviewPath=zfsas_source_review_path($start['token']);check((fileperms(dirname($reviewPath))&0777)===0700 && (fileperms($reviewPath)&0777)===0600 && fileowner($reviewPath)===0 && is_readable($reviewPath),'Review is not private to the privileged backend');
  check(file_get_contents($dir.'/zfs_send.conf')===$before,'Review or polling changed flash configuration');
  check(!json_decode(file_get_contents('/tmp/source-zfs.json'),true)['deleted'],'Review executed cleanup');
  $saved=endpoint('save-send-settings.php','POST',$post+['job_source_keep'=>['3'],'job_source_review'=>[$start['token']]]);check(!empty($saved['saved']),json_encode($saved));
- $actual=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());check(zfsas_source_policy($actual,$job)['keep']===3,'Actual save lost source policy');
+ $actual=zfsas_config_read_pair($dir)['send'];check(zfsas_source_policy($actual,$job)['keep']===3,'Actual save lost source policy');
  $post['config_revision']=$saved['revision'];
  $bad=endpoint('save-send-settings.php','POST',$post+['job_source_keep'=>['2']]);check(empty($bad['saved']),'Lower count bypassed review');
  $unchanged=endpoint('save-send-settings.php','POST',$post);check(!empty($unchanged['saved']),json_encode($unchanged));
- $actual=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());check(zfsas_source_policy($actual,$job)['keep']===3,'Older form discarded source policy');
+ $actual=zfsas_config_read_pair($dir)['send'];check(zfsas_source_policy($actual,$job)['keep']===3,'Older form discarded source policy');
  $post['config_revision']=$unchanged['revision'];$disabled=endpoint('save-send-settings.php','POST',$post+['job_source_keep'=>['0']]);check(!empty($disabled['saved']),json_encode($disabled));
- check(zfsas_source_policy(zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults()),$job)['keep']===0,'Disabling source retention failed');
+ check(zfsas_source_policy(zfsas_config_read_pair($dir)['send'],$job)['keep']===0,'Disabling source retention failed');
  // A new job can authorize future checkpoints without an existing-backlog review.
  $post['job_id']=['123456abcdef'];$post['config_revision']=$disabled['revision'];
  $new=endpoint('save-send-settings.php','POST',$post+['job_source_keep'=>['3']]);check(!empty($new['saved']),json_encode($new));
  $newJob=$job;$newJob['id']='123456abcdef';
- check(zfsas_source_policy(zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults()),$newJob)['keep']===3,'New local job lost default source retention');
+ check(zfsas_source_policy(zfsas_config_read_pair($dir)['send'],$newJob)['keep']===3,'New local job lost default source retention');
  echo "PASS: actual asynchronous review/status/save endpoints, CSRF, no pre-save deletion, explicit policy authorization, reduced-count rejection, omitted fields and disabling\n";
 }finally{proc_terminate($daemon,15);proc_close($daemon);unlink($runner);}

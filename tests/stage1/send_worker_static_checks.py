@@ -18,16 +18,13 @@ def main() -> int:
     worker = WORKER.read_text()
     ops_lib = OPS_LIB.read_text()
 
-    assert_contains(
-        worker,
-        "release_current_send_transfer_slot()",
-        "send worker cleanup trap must define the release_current_send_transfer_slot helper it calls",
-    )
-    assert_contains(
-        worker,
-        "release_send_transfer_slot \"$CURRENT_SEND_TRANSFER_SLOT\"",
-        "send worker transfer-slot cleanup helper must release the tracked slot",
-    )
+    cleanup = worker.split("cleanup() {", 1)[1].split("\n}", 1)[0]
+    assert_contains(cleanup, 'release_send_worker_launch_slot "$WORKER_LOCK_DIR"',
+                    "worker cleanup must release its queue manager launch slot")
+    if "acquire_send_transfer_slot" in ops_lib or "CURRENT_SEND_TRANSFER_SLOT" in worker:
+        raise AssertionError("the queue manager must be the sole owner of slot admission")
+    if "send_space_buffer_bytes() {" in worker:
+        raise AssertionError("the worker must use the same space buffer calculation as admission")
     assert_contains(
         ops_lib,
         "send_space_buffer_bytes()",
@@ -96,8 +93,8 @@ def main() -> int:
     )
     assert_contains(
         ops_lib,
-        "send_destination_actionable_for_schedule_transport()",
-        "scheduled send enqueue readiness must use a transport-aware destination check before SSH jobs can be queued",
+        "send_destination_pool_actionable_for_schedule_transport()",
+        "legacy preparation must verify the correct destination pool before cleanup",
     )
     assert_contains(
         ops_lib,
@@ -106,42 +103,22 @@ def main() -> int:
     )
     assert_contains(
         ops_lib,
-        "build_spiped_receive_command()",
-        "spiped transport must have one audited receiver command builder before pipeline plumbing is enabled",
+        "spiped_sender_settings_ready()",
+        "legacy spiped records must report invalid settings without building a pipeline",
     )
-    assert_contains(
-        ops_lib,
-        "build_spipe_send_command()",
-        "spiped sender pipelines must use the stdin/stdout spipe client, not try to pipe a zfs stream into the spiped daemon",
-    )
-    assert_contains(
-        ops_lib,
-        "spipe -t",
-        "spiped sender helper must target the remote receiver using spipe -t host:port",
-    )
+    for command in ("build_spipe_send_command", "build_spiped_receive_command", "spipe -t", "spiped -d"):
+        if command in ops_lib or command in worker:
+            raise AssertionError(f"unsupported spiped command still present: {command}")
     assert_contains(
         ops_lib,
         "SEND_SPIPED_REMOTE_HOST",
         "queue library must load sender-side remote spiped host configuration before spiped transport can run",
     )
-    assert_contains(
-        ops_lib,
-        "spiped -d -s '",
-        "spiped receiver command must run in decrypt/server mode on the configured receiver side",
-    )
-    scheduled_ready_body = ops_lib.split("function scheduled_send_job_zfs_actionable() {", 1)[1].split("\n}\n", 1)[0]
-    assert_contains(
-        scheduled_ready_body,
-        "SCHEDULE_TRANSPORT",
-        "scheduled send readiness must inspect the configured transport, not assume a local destination",
-    )
-    assert_contains(
-        scheduled_ready_body,
-        "send_destination_actionable_for_schedule_transport",
-        "scheduled send readiness must probe SSH destinations over SSH instead of local zfs",
-    )
-    if "send_destination_actionable \"$dest_root\"" in scheduled_ready_body:
-        raise AssertionError("scheduled send readiness must not call the local-only destination readiness helper directly")
+    native = (ROOT / "source/usr/local/emhttp/plugins/zfs.snapsync/php/replication-schedule-worker.php").read_text()
+    assert_contains(native, "zfsas_receiver_context($p['job'],$p['receiverConfig']",
+                    "native admission must use the captured transport")
+    assert_contains(native, "zfsas_recovery_preflight($p['job'],$members,$context['read'],$context['endpoint'])",
+                    "preflight must probe the captured receiver, including SSH")
 
     worker_destination_ready_body = worker.split("send_destination_actionable_for_transport() {", 1)[1].split("\n}\n", 1)[0]
     assert_contains(
@@ -151,11 +128,9 @@ def main() -> int:
     )
     assert_contains(
         worker_destination_ready_body,
-        "build_spipe_send_command spipe_command",
+        'spiped_sender_settings_ready "$message_var"',
         "spiped readiness must validate sender endpoint/key settings before creating source checkpoints",
     )
-    if "spiped)" not in worker_destination_ready_body and "send_destination_actionable \"$destination\"" in worker_destination_ready_body:
-        raise AssertionError("spiped worker readiness must not use local-only destination readiness")
 
     assert_contains(
         worker,

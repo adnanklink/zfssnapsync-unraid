@@ -34,4 +34,15 @@ $converted = ZfsasSchedule::autoSave($old, $old, true, 2000);
 check($converted['kind'] === 'interval' && $converted['anchor'] === 2000, 'Explicit conversion did not anchor to Save');
 $old['SCHEDULE_SPEC'] = json_encode($converted);
 check(ZfsasSchedule::autoSave($old, $old, false, 3000) === $converted, 'Unrelated save shifted interval cadence');
+$now=strtotime('2026-12-13 06:30:50 UTC');
+foreach (['daily','weekly','custom'] as $mode) {
+    $input=['SCHEDULE_MODE'=>$mode,'SCHEDULE_DAILY_HOUR'=>3,'SCHEDULE_DAILY_MINUTE'=>0,
+        'SCHEDULE_WEEKLY_DAY'=>0,'SCHEDULE_WEEKLY_HOUR'=>3,'SCHEDULE_WEEKLY_MINUTE'=>0,'CUSTOM_CRON_SCHEDULE'=>'0 3 * * *'];
+    $saved=ZfsasSchedule::autoSave(['SCHEDULE_MODE'=>'disabled'],$input,false,$now);
+    $next=ZfsasSchedule::preview($saved,$now,$utc)['nextScheduledTime'];
+    check($next>$now && ZfsasSchedule::occurrence($saved,$now,$utc,false)===null,'New calendar caught up before Save');
+    check(ZfsasSchedule::occurrence($saved,$next,$utc,false)===$next,'Preview and first occurrence differ');
+    $previous=$input+['SCHEDULE_SPEC'=>json_encode($saved)];
+    check(ZfsasSchedule::autoSave($previous,$input,false,$next+10)===$saved,'Unrelated save moved activation');
+}
 echo "PASS: seven-minute/five-hour intervals, Save anchor, coalesced catch-up, legacy alignment, daily/weekly DST gaps and folds, leap-day cron and validation\n";

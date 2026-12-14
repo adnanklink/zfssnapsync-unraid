@@ -5,7 +5,8 @@ try {
     if (!zfsas_validate_csrf_token($error)) { zfsas_emit_marked_json(['ok' => false, 'error' => $error], 403); }
     $dataset = trim((string) ($_POST['dataset'] ?? ''));
     $action = $_POST['action'] ?? '';
-    $rows = zfsas_sm_dataset_snapshots($dataset, $error, true);
+    $pair = zfsas_config_read_pair(zfsas_sm_plugin_config_dir());
+    $rows = zfsas_sm_dataset_snapshots($dataset, $error, true, $pair);
     if ($error) { throw new RuntimeException($error); }
     $map = array_column($rows, null, 'snapshot');
     $snapshots = $_POST['snapshots'] ?? [];
@@ -22,20 +23,18 @@ try {
         $receipt = zfsas_native_manual_send($row['snapshot'],(string)$row['guid'],$destination,(string)($_POST['command_id'] ?? ''),$action === 'restore' ? 'restore' : 'backup');
         zfsas_emit_marked_json(['ok' => true, 'dataset' => $dataset, 'message' => ($action === 'restore' ? 'Restore submitted. The new destination will be writable and left unmounted.' : 'Backup send submitted. The destination will be read-only.')] + $receipt);
     }
-    $batch = zfsas_sm_new_batch($dataset, $action);
+    $batch = zfsas_sm_new_batch($dataset, $action, $pair['revision']);
     if ($action === 'take_snapshot') {
-        $name = trim((string) ($_POST['snapshot_name'] ?? ''));
-        if (!zfsas_sm_is_valid_snapshot_name($name) || isset($map[$dataset . '@' . $name])) { throw new RuntimeException('Choose a valid snapshot name that does not already exist.'); }
-        $batch['items'] = [['snapshot' => $dataset . '@' . $name, 'guid' => '', 'identity' => $dataset . '@' . $name . '#', 'state' => 'queued', 'candidate' => true, 'reason' => 'Create this snapshot']];
-        $batch['state'] = 'review';
+        $snapshot = $dataset . '@' . trim((string) ($_POST['snapshot_name'] ?? ''));
+        $batch['items'][] = ['snapshot' => $snapshot, 'guid' => '', 'identity' => $snapshot . '#'];
     } else {
         foreach (array_unique($snapshots) as $snapshot) {
             if (!isset($map[$snapshot])) { throw new RuntimeException('Snapshot no longer exists. Refresh first.'); }
             $row = $map[$snapshot];
             $batch['items'][] = ['snapshot' => $snapshot, 'guid' => $row['guid'], 'identity' => $row['identity'], 'state' => 'queued'];
         }
-        zfsas_sm_batch_review($batch, $rows);
     }
+    zfsas_sm_batch_review($batch, $rows);
     zfsas_sm_batch_store($batch);
     zfsas_emit_marked_json(zfsas_sm_batch_payload($batch));
 } catch (Throwable $error) { zfsas_emit_marked_json(['ok' => false, 'error' => $error->getMessage()], 409); }

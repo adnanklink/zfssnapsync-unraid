@@ -1,15 +1,43 @@
 (() => {
-const pageOptions = JSON.parse(document.getElementById('migration-options').textContent);
+  'use strict';
+  const [statusUrl, actionUrl] = JSON.parse(document.getElementById('migration-options').textContent);
+  const confirmation = byId('migrate-review-confirm');
+  const datasetSelect = byId('migrate_dataset');
+  const backButton = byId('migrate_back');
+  const startButton = byId('migrate_start');
+  let step = 'selection';
+  let startBusy = false;
+  let reviewedDataset = '', lastPreview = null, lastDocker = null, lastStatus = {};
 
-(function () {
-  var statusUrl = pageOptions[0];
-  var actionUrl = pageOptions[1];
-  var pollTimer = null;
-  var currentDataset = '';
-  var startBusy = false;
-  var reviewedDataset = '', lastPreview = null, lastDocker = null, lastStatus = {}, pendingInspection = false;
-  var confirmation = document.getElementById('migrate-review-confirm');
-  confirmation.addEventListener('change', function () { updateMigrationControls(lastStatus, selectedDatasetValue() !== ''); });
+  function showStep(next, focus = false) {
+    const monitoring = next === 'monitor';
+    const liveRows = monitoring && statusMatchesSelectedDataset(lastStatus) && (lastStatus.isActive || lastStatus.isStale);
+    byId('migration-selection').hidden = next !== 'selection';
+    byId('migration-folders').hidden = next !== 'review' && !liveRows;
+    byId('migration-containers').hidden = byId('migration-folders').hidden;
+    byId('migration-approval').hidden = next !== 'review';
+    byId('migration-monitor').hidden = !monitoring;
+    byId('migration-log').hidden = !monitoring;
+    backButton.hidden = next === 'selection' || !!(lastStatus.isActive || lastStatus.isStale || lastStatus.recoveryPending);
+    if (next === step) return;
+    step = next;
+    const active = ['selection', 'review', 'monitor'].indexOf(step);
+    Array.from(byId('migration-steps').children).forEach((item, index) => {
+      if (index === active) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    });
+    if (focus) {
+      if (step === 'selection') datasetSelect.focus();
+      else byId(monitoring ? 'migration-monitor' : 'migration-folders').querySelector('h3').focus();
+    }
+  }
+
+  function invalidateReview() {
+    confirmation.checked = false;
+    reviewedDataset = '';
+    lastPreview = null;
+    lastDocker = null;
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -22,112 +50,6 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  }
-
-  function discoverCsrfToken() {
-    var globalCandidates = [document.querySelector('.zfsas-workspace')?.dataset.csrf, window.csrf_token, window.CSRF_TOKEN, window.csrfToken];
-    for (var i = 0; i < globalCandidates.length; i += 1) {
-      if (typeof globalCandidates[i] === 'string' && globalCandidates[i].length > 0) {
-        return globalCandidates[i];
-      }
-    }
-
-    var selectors = ['input[name="csrf_token"]', 'input[name="csrf-token"]', 'input[name="_csrf"]', 'meta[name="csrf_token"]', 'meta[name="csrf-token"]', 'meta[name="x-csrf-token"]'];
-    for (var j = 0; j < selectors.length; j += 1) {
-      var node = document.querySelector(selectors[j]);
-      if (!node) {
-        continue;
-      }
-      if (node.tagName === 'META') {
-        var content = node.getAttribute('content');
-        if (typeof content === 'string' && content.length > 0) {
-          return content;
-        }
-      } else if (typeof node.value === 'string' && node.value.length > 0) {
-        return node.value;
-      }
-    }
-
-    return '';
-  }
-
-  function requestJson(url, onSuccess, onError) {
-    var xhr = new XMLHttpRequest();
-    xhr.open('GET', url, true);
-    xhr.timeout = 20000;
-    xhr.setRequestHeader('Accept', 'application/json');
-    xhr.onreadystatechange = function () {
-      if (xhr.readyState !== 4) {
-        return;
-      }
-      var payload;
-      try {
-        payload = parsePossiblyWrappedJson(xhr.responseText);
-      } catch (error) {
-        onError(error);
-        return;
-      }
-      if (xhr.status < 200 || xhr.status >= 300) {
-        onError(new Error((payload && payload.error) ? payload.error : ('HTTP ' + xhr.status)));
-        return;
-      }
-      onSuccess(payload);
-    };
-    xhr.onerror = function () {
-      onError(new Error('Network error.'));
-    };
-    xhr.ontimeout = function () {
-      onError(new Error('Request timed out.'));
-    };
-    xhr.send();
-  }
-
-  function requestJsonPost(url, bodyParams, onSuccess, onError) {
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
-    xhr.timeout = 45000;
-    xhr.setRequestHeader('Accept', 'application/json');
-    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-
-    xhr.onreadystatechange = function () {
-      if (xhr.readyState !== 4) {
-        return;
-      }
-      var payload;
-      try {
-        payload = parsePossiblyWrappedJson(xhr.responseText);
-      } catch (error) {
-        onError(error);
-        return;
-      }
-      if (xhr.status < 200 || xhr.status >= 300) {
-        onError(new Error((payload && payload.error) ? payload.error : ('HTTP ' + xhr.status)), payload);
-        return;
-      }
-      onSuccess(payload);
-    };
-
-    xhr.onerror = function () {
-      onError(new Error('Network error.'));
-    };
-
-    xhr.ontimeout = function () {
-      onError(new Error('Request timed out.'));
-    };
-
-    var params = new URLSearchParams();
-    Object.keys(bodyParams || {}).forEach(function (key) {
-      params.append(key, bodyParams[key]);
-    });
-
-    var csrfToken = discoverCsrfToken();
-    if (csrfToken !== '') {
-      xhr.setRequestHeader('X-CSRF-Token', csrfToken);
-      params.append('csrf_token', csrfToken);
-    }
-
-    xhr.send(params.toString());
   }
 
   function formatBytes(value) {
@@ -146,78 +68,6 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
       unitIndex += 1;
     }
     return size.toFixed(size >= 100 ? 0 : 1) + ' ' + units[unitIndex];
-  }
-
-  function extractMarkedJson(raw) {
-    var beginMarker = 'ZFSAS_JSON_BEGIN';
-    var endMarker = 'ZFSAS_JSON_END';
-    var start = raw.indexOf(beginMarker);
-    if (start === -1) {
-      return null;
-    }
-    var contentStart = start + beginMarker.length;
-    var end = raw.indexOf(endMarker, contentStart);
-    if (end === -1 || end <= contentStart) {
-      return null;
-    }
-    return raw.slice(contentStart, end).trim();
-  }
-
-  function isExpectedJsonPayload(payload) {
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      return false;
-    }
-    if (!Object.prototype.hasOwnProperty.call(payload, 'ok') || typeof payload.ok !== 'boolean') {
-      return false;
-    }
-    return true;
-  }
-
-  function parsePossiblyWrappedJson(rawText) {
-    var raw = String(rawText == null ? '' : rawText).trim();
-    var parseError = null;
-
-    if (raw === '') {
-      throw new Error('Empty response.');
-    }
-
-    if (raw.charAt(0) === '<') {
-      throw new Error('Response was wrapped by the web UI or theme. Reload the page and try again.');
-    }
-
-    var marked = extractMarkedJson(raw);
-    if (marked !== null) {
-      var markedPayload = JSON.parse(marked);
-      if (isExpectedJsonPayload(markedPayload)) {
-        return markedPayload;
-      }
-      parseError = new Error('Unexpected JSON response shape.');
-    }
-
-    try {
-      var directPayload = JSON.parse(raw);
-      if (isExpectedJsonPayload(directPayload)) {
-        return directPayload;
-      }
-      parseError = new Error('Unexpected JSON response shape.');
-    } catch (error) {
-      parseError = error;
-    }
-
-    var start = raw.indexOf('{');
-    var end = raw.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      try {
-        var candidatePayload = JSON.parse(raw.slice(start, end + 1));
-        if (isExpectedJsonPayload(candidatePayload)) {
-          return candidatePayload;
-        }
-      } catch (candidateError) {
-        parseError = parseError || candidateError;
-      }
-    }
-
-    throw parseError || new Error('Invalid JSON response.');
   }
 
   function progressHtml(percent) {
@@ -287,11 +137,13 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
   }
 
   function updateMigrationControls(status, hasSelectedDataset) {
-    var startButton = byId('migrate_start');
     var previewButton = byId('migrate_preview');
     var isRunning = !!(status && status.isActive);
-    var isInterrupted = !!(status && status.isStale);
+    var isInterrupted = !!(status && (status.isStale || status.recoveryPending));
 
+    confirmation.disabled = startBusy || !reviewedDataset || isRunning || isInterrupted;
+    backButton.disabled = startBusy;
+    byId('migrate_refresh').disabled = startBusy;
     if (startButton) {
       startButton.disabled = startBusy || !hasSelectedDataset || isRunning || isInterrupted || reviewedDataset !== selectedDatasetValue() || !confirmation.checked;
       if (isRunning) {
@@ -417,7 +269,9 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
 
     var waitingEl = byId('migrate_waiting_notice');
     if (status && status.isStale) {
-      waitingEl.innerHTML = '<div class="zfsas-alert zfsas-alert-error">Dataset migrator worker stopped before it finished. Review the live log, then restart the migration or recovery if needed.</div>';
+      waitingEl.innerHTML = '<div class="zfsas-alert zfsas-alert-error">Dataset migrator worker stopped before it finished. Preserve both copies and review the log and recovery checkpoint.</div>';
+    } else if (status && status.recoveryPending && !status.isActive) {
+      waitingEl.innerHTML = '<div class="zfsas-alert zfsas-alert-error">Migration recovery is pending. Preserve both copies and the checkpoint. Check the migration log before retrying recovery.</div>';
     } else if (status && String(status.WAITING_FOR_SPACE || '0') === '1') {
       waitingEl.innerHTML = '<div class="zfsas-alert zfsas-alert-warn">Free space is too low for <strong>'
         + escapeHtml(status.WAITING_LABEL || 'the current folder')
@@ -483,7 +337,7 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
       html += '<tr>';
       html += '<td><code>' + escapeHtml(row.name || '') + '</code></td>';
       html += '<td><code>' + escapeHtml(row.targetDataset || '') + '</code></td>';
-      html += '<td>' + escapeHtml(formatBytes(row.sizeBytes || 0)) + '</td>';
+      html += '<td>' + escapeHtml(row.sizeBytes == null ? (state === 'eligible' ? 'Unavailable' : '—') : formatBytes(row.sizeBytes)) + '</td>';
       html += '<td>' + stateChip(normalizeStateLabel(state), chipKind) + '</td>';
       html += '<td>' + progressHtml(row.progressPercent || 0) + '</td>';
       html += '<td>' + escapeHtml(row.message || '') + '</td>';
@@ -519,6 +373,7 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
           restartName: row.restartName,
           restartMax: row.restartMax,
           startState: 'running_before_start',
+          mounts: row.mounts,
           note: (row.restartName && row.restartName !== 'no') ? 'Tool will temporarily disable this restart policy while the migration is active.' : 'Will be stopped if it is still running when the migration starts.'
         };
       });
@@ -532,7 +387,8 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
     }
 
     if (!rows.length) {
-      el.innerHTML = '<tr><td colspan="4" class="zfsas-dm-help">No running containers are currently reported.</td></tr>';
+      const message = docker ? 'No running containers use the selected folders.' : 'Container inspection unavailable.';
+      el.innerHTML = '<tr><td colspan="4" class="zfsas-dm-help">' + message + '</td></tr>';
       return;
     }
 
@@ -547,7 +403,11 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
       html += '<td><code>' + escapeHtml(row.name || '') + '</code></td>';
       html += '<td>' + stateChip(policy, policy === 'no' ? '' : 'warn') + '</td>';
       html += '<td>' + stateChip(normalizeStateLabel(state), kind) + '</td>';
-      html += '<td>' + escapeHtml(row.note || '') + '</td>';
+      html += '<td>' + escapeHtml(row.note || '');
+      if (Array.isArray(row.mounts)) {
+        row.mounts.forEach(function (mount) { html += '<br><code>' + escapeHtml(mount) + '</code>'; });
+      }
+      html += '</td>';
       html += '</tr>';
     });
     el.innerHTML = html;
@@ -565,139 +425,136 @@ const pageOptions = JSON.parse(document.getElementById('migration-options').text
     el.textContent = lines.join('\n');
   }
 
-  var statusBusy = false;
-  var statusGeneration = 0;
-  function refreshStatus(inspect) {
-    if (inspect === true) {
-      pendingInspection = true; reviewedDataset = ''; confirmation.checked = false;
+  let statusBusy = false;
+  let pendingInspection = false;
+  let statusGeneration = 0;
+
+  async function refreshStatus(inspect = false) {
+    if (inspect) {
+      pendingInspection = true;
+      invalidateReview();
       updateMigrationControls(lastStatus, selectedDatasetValue() !== '');
     }
-    if (statusBusy || document.hidden) { return; }
-    inspect = pendingInspection; pendingInspection = false;
+    if (statusBusy || startBusy || document.hidden) return;
+    inspect = pendingInspection;
+    pendingInspection = false;
     statusBusy = true;
-    var generation = statusGeneration;
-    var dataset = selectedDatasetValue();
-    currentDataset = dataset;
-    renderPageStatus('Refreshing dataset migrator status...', false);
-    requestJson(
-      statusUrl + '?dataset=' + encodeURIComponent(dataset) + (inspect ? '' : '&mode=runtime') + '&_=' + Date.now(),
-      function (payload) {
-        statusBusy = false;
-        if (generation !== statusGeneration || dataset !== selectedDatasetValue()) { refreshStatus(); return; }
-        var status = payload.status || {};
-        if (status.isActive || lastStatus.isActive) { reviewedDataset = ''; confirmation.checked = false; }
-        lastStatus = status;
-        var hasSelectedDataset = (currentDataset || payload.selectedDataset || selectedDatasetValue()) !== '';
-        if (Array.isArray(payload.datasets)) populateDatasetSelect(payload.datasets, currentDataset || payload.selectedDataset || status.DATASET || '');
-        if (inspect) { lastPreview = payload.preview; lastDocker = payload.docker; reviewedDataset = payload.preview && !payload.previewError ? dataset : ''; confirmation.checked = false; }
-        hasSelectedDataset = selectedDatasetValue() !== '';
-        renderSummary(status);
-        renderFolderRows(lastPreview, status);
-        renderContainerRows(lastDocker, status);
-        renderLog(payload.logTail || []);
-        updateMigrationControls(status, hasSelectedDataset);
-        document.dispatchEvent(new CustomEvent('zfsas:migration-state',{detail:{active:!!status.isActive,reviewed:inspect&&!!reviewedDataset}}));
-
-        if (payload.datasetError) {
-          renderFeedback(payload.datasetError, 'error');
-        } else if (payload.previewError && currentDataset !== '') {
-          renderFeedback(payload.previewError, 'error');
-        } else if (payload.docker && payload.docker.error) {
-          renderFeedback(payload.docker.error, 'warn');
-        } else {
-          renderFeedback('', '');
-        }
-
-        if (status && status.isStale) {
-          renderPageStatus('Dataset migrator worker stopped before it finished.', true);
-        } else if (status && status.isActive && String(status.WAITING_FOR_SPACE || '0') === '1') {
-          renderPageStatus('Dataset migration is waiting for free space before touching the next folder.', false);
-        } else if (status && status.isActive) {
-          renderPageStatus('Dataset migration is running in the background.', false);
-        } else {
-          renderPageStatus('Dataset migrator is ready.', false);
-        }
-        if (pendingInspection) refreshStatus();
-      },
-      function (error) {
-        statusBusy = false;
-        if (generation !== statusGeneration || dataset !== selectedDatasetValue()) { refreshStatus(); return; }
-        renderPageStatus('Dataset migrator refresh failed: ' + error.message, true);
+    const generation = statusGeneration;
+    const dataset = selectedDatasetValue();
+    const query = new URLSearchParams({dataset});
+    if (!inspect) query.set('mode', 'runtime');
+    try {
+      const payload = await ZfsasRequests.request('migration-status', statusUrl + '?' + query, null, 20000);
+      if (generation !== statusGeneration || dataset !== selectedDatasetValue()) return;
+      const status = payload.status;
+      if (!status || typeof status !== 'object') throw new Error('Missing worker status.');
+      const blocked = status.isActive || status.isStale || status.recoveryPending;
+      const previous = lastStatus;
+      lastStatus = status;
+      if (inspect && Array.isArray(payload.datasets)) {
+        populateDatasetSelect(payload.datasets, dataset || status.DATASET || '');
       }
-    );
-  }
+      if (blocked || previous.isActive) invalidateReview();
+      const issue = payload.datasetError || payload.previewError || payload.docker?.error;
+      if (inspect) {
+        renderFeedback(issue || '', 'error');
+        if (!blocked && dataset && dataset === selectedDatasetValue() && payload.preview?.folders) {
+          lastPreview = payload.preview;
+          lastDocker = payload.docker;
+          if (!issue && lastPreview.eligibleCount > 0 && lastPreview.review && Array.isArray(lastDocker?.runningContainers)) {
+            reviewedDataset = dataset;
+          } else if (!issue) {
+            renderFeedback('No eligible folders are available. Review the folder list and preview again.', 'warn');
+          }
+        }
+      }
+      renderSummary(status);
+      renderFolderRows(lastPreview, status);
+      renderContainerRows(lastDocker, status);
+      renderLog(payload.logTail || []);
+      updateMigrationControls(status, selectedDatasetValue() !== '');
 
-  function startPolling() {
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
+      if (blocked || previous.isActive || step === 'monitor') {
+        showStep('monitor');
+      } else if (inspect && lastPreview) {
+        showStep('review', true);
+      } else if (inspect && !dataset && status.STATE === 'failed') {
+        showStep('monitor');
+      }
+
+      if (status.isStale) {
+        renderPageStatus('Dataset migrator worker stopped before it finished.', true);
+      } else if (status && status.isActive && String(status.WAITING_FOR_SPACE || '0') === '1') {
+        renderPageStatus('Dataset migration is waiting for free space before touching the next folder.', false);
+      } else if (status.isActive) {
+        renderPageStatus('Dataset migration is running in the background.', false);
+      } else if (status.recoveryPending) {
+        renderPageStatus('Migration recovery is pending. Inspect the worker log.', true);
+      } else if (step === 'monitor') {
+        renderPageStatus(status.MESSAGE || 'Check the latest worker status and log.', status.STATE === 'failed');
+      } else if (step === 'review') {
+        renderPageStatus(reviewedDataset ? 'Review the selected folders and containers.' : 'Migration cannot start from this preview.', !reviewedDataset);
+      } else {
+        renderPageStatus('Select a dataset and preview its folders.', false);
+      }
+    } catch (error) {
+      if (generation === statusGeneration) {
+        renderPageStatus('Dataset migrator refresh failed. ' + error.message, true);
+      }
+    } finally {
+      statusBusy = false;
+      if (generation !== statusGeneration || pendingInspection) refreshStatus();
     }
-    refreshStatus(true);
-    pollTimer = window.setInterval(refreshStatus, 10000);
   }
 
-  var datasetSelect = byId('migrate_dataset');
-  if (datasetSelect) {
-    datasetSelect.addEventListener('change', function () {
-      statusGeneration++;
-      currentDataset = datasetSelect.value || '';
-      reviewedDataset = ''; lastPreview = null; lastDocker = null; confirmation.checked = false;
-      updateMigrationControls(lastStatus, currentDataset !== '');
-      refreshStatus();
-    });
+  function resetSelection() {
+    statusGeneration++;
+    pendingInspection = false;
+    invalidateReview();
+    renderFeedback('', '');
+    updateMigrationControls(lastStatus, selectedDatasetValue() !== '');
+    showStep('selection', true);
+    refreshStatus();
   }
 
-  var refreshButton = byId('migrate_refresh');
-  if (refreshButton) {
-    refreshButton.addEventListener('click', function () {
-      refreshStatus();
-    });
-  }
-
+  confirmation.addEventListener('change', () => updateMigrationControls(lastStatus, selectedDatasetValue() !== ''));
+  datasetSelect.addEventListener('change', resetSelection);
+  backButton.addEventListener('click', resetSelection);
+  byId('migrate_refresh').addEventListener('click', () => refreshStatus(
+    step === 'review' || (step === 'selection' && !selectedDatasetValue())
+  ));
   var previewButton = byId('migrate_preview');
-  if (previewButton) {
-    previewButton.addEventListener('click', function () {
-      renderPageStatus('Previewing top-level folders...', false);
-      refreshStatus(true);
-    });
-  }
+  previewButton.addEventListener('click', function () {
+    renderPageStatus('Previewing top-level folders...', false);
+    refreshStatus(true);
+  });
 
-  var startButton = byId('migrate_start');
-  if (startButton) {
-    startButton.addEventListener('click', function () {
-      var dataset = selectedDatasetValue();
-      if (!dataset || startBusy || reviewedDataset !== dataset || !confirmation.checked) {
-        if (!dataset) {
-          renderFeedback('Choose a dataset first.', 'warn');
-        }
-        return;
-      }
+  startButton.addEventListener('click', async () => {
+    const dataset = selectedDatasetValue();
+    if (step !== 'review' || startBusy || !dataset || reviewedDataset !== dataset || !confirmation.checked ||
+        lastStatus.isActive || lastStatus.isStale || lastStatus.recoveryPending) return;
+    startBusy = true;
+    statusGeneration++;
+    updateMigrationControls(lastStatus, true);
+    renderPageStatus('Starting dataset migration...', false);
+    renderFeedback('', '');
+    try {
+      const payload = await ZfsasRequests.request('migration-start', actionUrl,
+        {action: 'start', dataset: dataset, review: lastPreview.review}, 45000);
+      renderFeedback(payload.message || 'Dataset migration started.', 'info');
+      showStep('monitor', true);
+    } catch (error) {
+      renderFeedback(error.message + ' Check worker status before previewing again.', 'error');
+      showStep('monitor', true);
+    } finally {
+      invalidateReview();
+      startBusy = false;
+      updateMigrationControls(lastStatus, true);
+      refreshStatus();
+    }
+  });
 
-      startBusy = true;
-      startButton.disabled = true;
-      renderPageStatus('Starting dataset migration...', false);
-      renderFeedback('', '');
-
-      requestJsonPost(
-        actionUrl,
-        {action: 'start', dataset: dataset},
-        function (payload) {
-          startBusy = false; reviewedDataset = ''; confirmation.checked = false;
-          updateMigrationControls(lastStatus, selectedDatasetValue() !== '');
-          renderFeedback(payload && payload.message ? payload.message : 'Dataset migration started.', 'info');
-          byId('migration-monitor').scrollIntoView({block:'start'});
-          refreshStatus();
-        },
-        function (error, payload) {
-          startBusy = false;
-          updateMigrationControls({}, selectedDatasetValue() !== '');
-          renderFeedback((payload && payload.error) ? payload.error : error.message, 'error');
-          renderPageStatus('Dataset migration did not start.', true);
-        }
-      );
-    });
-  }
-
-  startPolling();
-})();
-
+  refreshStatus(true);
+  window.setInterval(refreshStatus, 10000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
 })();

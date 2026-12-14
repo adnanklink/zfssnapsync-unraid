@@ -27,6 +27,14 @@ check(probe()[0] === 0, 'Valid captured approval required a status manifest: ' .
 zfsas_sm_batch_store(array_replace($batch, ['approvedAt'=>0, 'items'=>[]]));
 check(probe()[0] === 0, 'Status manifest replaced journal authority');
 check(probe('tank/data@auto-other')[0] === 1 && probe('tank/data@auto-test','999')[0] === 1, 'Captured selection expanded');
+$dir=zfsas_sm_plugin_config_dir();
+@mkdir($dir,0700,true);
+$config=$dir.'/zfs_snapsync.conf';
+file_put_contents($fixture.'/zfs',"#!/bin/sh\necho PREFIX=changed- > $config\ncat /tmp/delete-approval-fixture/row\n");
+[$exit,$message]=probe();
+check($exit===1 && str_contains($message,'changed during inventory'),'Changed settings escaped the last inventory check: '.$message);
+unlink($config);
+file_put_contents($fixture.'/zfs',"#!/bin/sh\ncat /tmp/delete-approval-fixture/row\n");
 foreach ([4=>'1', 5=>'999', 7=>'tank/clone'] as $column=>$value) {
     $live = $liveRow; $live[$column] = $value;
     file_put_contents($fixture . '/row', implode("\t", $live) . "\n");

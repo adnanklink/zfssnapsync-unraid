@@ -19,7 +19,7 @@ function blocked($fn){try{$fn();}catch(RuntimeException $e){return $e->getMessag
 $dir='/boot/config/plugins/zfs.snapsync';mkdir($dir,0775,true);
 file_put_contents($dir.'/zfs_snapsync.conf',"DATASETS=\"tank/test:1G\"\nPREFIX=\"auto-\"\nSCHEDULE_MODE=\"disabled\"\n");
 file_put_contents($dir.'/zfs_send.conf',"SEND_SNAPSHOT_PREFIX=\"send-\"\n");
-file_put_contents('/usr/local/sbin/zfs_snapsync',"#!/bin/bash\necho started >> /tmp/compat-worker\nwhile [[ ! -f /tmp/compat-release ]]; do sleep .05; done\necho finished >> /tmp/compat-worker\n");chmod('/usr/local/sbin/zfs_snapsync',0755);
+file_put_contents('/usr/local/sbin/zfs_snapsync',"#!/bin/bash\necho started >> /tmp/compat-worker\nwhile [[ ! -f /tmp/compat-release ]]; do sleep .05; done\necho finished >> /tmp/compat-worker\nphp /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php coverage 1 0 1 1 0 0 0 0\n");chmod('/usr/local/sbin/zfs_snapsync',0755);
 check(!zfsas_service_compatibility([])['compatible'],'Missing handshake accepted');
 foreach(['build','protocol','actions'] as $key){$hello=zfsas_service_handshake();unset($hello[$key]);check(!zfsas_service_compatibility($hello)['compatible'],'Missing '.$key.' accepted');}
 zfsas_lifecycle('watchdog');$first=rpc('auto',['commandId'=>'compat-first']);
@@ -47,7 +47,7 @@ $held=fopen('/var/run/zfs-snapsync-coordinator/lifecycle.lock','c');flock($held,
 zfsas_lifecycle('prepare');
 $daemon=$plugin.'/php/coordinator-daemon.php';$current=file_get_contents($daemon);
 $old=str_replace("    if (\$action === 'handshake') { return \$service; }",'', $current);
-$old=str_replace("'service'=>\$service, ",'',$old);
+$old=str_replace("'service'=>\$service,",'',$old);
 file_put_contents($daemon,$old);unlink($dir.'/maintenance');unlink('/var/run/zfs-snapsync-coordinator/refresh.json');
 $process=proc_open([PHP_BINARY,$daemon],[0=>['file','/dev/null','r'],1=>['file','/tmp/old-coordinator.log','a'],2=>['file','/tmp/old-coordinator.log','a']],$pipes);
 until(function(){try{return zfsas_coordinator_request(['action'=>'handshake'])['ok']===false;}catch(Throwable $e){return false;}});

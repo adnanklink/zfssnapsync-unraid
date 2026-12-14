@@ -49,7 +49,7 @@ $sshMissingHost = base_post('ssh');
 $sshMissingHost['send_ssh_host'] = '';
 $sshMissingHost['send_ssh_port'] = '22';
 $sshMissingHost['send_ssh_user'] = 'root';
-$sshResult = zfsas_send_handle_save_request($sshMissingHost, $configDir, $configFile, $syncScript, $config, '/Settings/ZFSSnapshots');
+$sshResult = zfsas_send_handle_save_request($sshMissingHost, $configDir, $syncScript, '/Settings/ZFSSnapshots');
 assert_true(!$sshResult['saved'], 'SSH jobs must not be saved without a configured SSH host.');
 assert_error_contains($sshResult, 'SSH host is required when any ZFS send job uses SSH transport.', 'SSH missing-host validation should explain the required receiver host.');
 
@@ -57,7 +57,7 @@ $spipedMissingEndpoint = base_post('spiped');
 $spipedMissingEndpoint['send_spiped_remote_host'] = '';
 $spipedMissingEndpoint['send_spiped_remote_port'] = '8023';
 $spipedMissingEndpoint['send_spiped_key_path'] = '/boot/config/plugins/zfs.snapsync/spiped/key.bin';
-$spipedEndpointResult = zfsas_send_handle_save_request($spipedMissingEndpoint, $configDir, $configFile, $syncScript, $config, '/Settings/ZFSSnapshots');
+$spipedEndpointResult = zfsas_send_handle_save_request($spipedMissingEndpoint, $configDir, $syncScript, '/Settings/ZFSSnapshots');
 assert_true(!$spipedEndpointResult['saved'], 'spiped jobs must not be saved without a configured remote receiver host.');
 assert_error_contains($spipedEndpointResult, 'spiped remote host is required when any ZFS send job uses spiped transport.', 'spiped missing-host validation should explain the required receiver endpoint.');
 
@@ -65,16 +65,23 @@ $spipedMissingKey = base_post('spiped');
 $spipedMissingKey['send_spiped_remote_host'] = 'receiver.example.test';
 $spipedMissingKey['send_spiped_remote_port'] = '8023';
 $spipedMissingKey['send_spiped_key_path'] = '';
-$spipedKeyResult = zfsas_send_handle_save_request($spipedMissingKey, $configDir, $configFile, $syncScript, $config, '/Settings/ZFSSnapshots');
+$spipedKeyResult = zfsas_send_handle_save_request($spipedMissingKey, $configDir, $syncScript, '/Settings/ZFSSnapshots');
 assert_true(!$spipedKeyResult['saved'], 'spiped jobs must not be saved without a configured symmetric-key path.');
 assert_error_contains($spipedKeyResult, 'spiped key path is required when any ZFS send job uses spiped transport.', 'spiped missing-key validation should explain the required local key path.');
+
+$complete = $spipedMissingKey;
+$complete['send_spiped_key_path'] = '/boot/key';
+$complete['config_revision'] = zfsas_config_revision($configDir);
+$result = zfsas_send_handle_save_request($complete, $configDir, $syncScript, '/Settings/ZFSSnapshots');
+assert_true(!$result['saved'], 'Fully populated spiped jobs are unsupported.');
+assert_error_contains($result, 'spiped is unsupported', 'spiped needs an actionable refusal.');
 
 $validSsh = base_post('ssh');
 $validSsh['config_revision'] = zfsas_config_revision($configDir);
 $validSsh['send_ssh_host'] = 'receiver.example.test';
 $validSsh['send_ssh_port'] = '22';
 $validSsh['send_ssh_user'] = 'root';
-$validSshResult = zfsas_send_handle_save_request($validSsh, $configDir, $configFile, $syncScript, $config, '/Settings/ZFSSnapshots');
+$validSshResult = zfsas_send_handle_save_request($validSsh, $configDir, $syncScript, '/Settings/ZFSSnapshots');
 assert_true($validSshResult['saved'], 'SSH jobs with receiver host and non-interactive/preconfigured auth should still save.');
 assert_true(strpos(file_get_contents($configFile), 'SEND_RATE_LIMIT="1M"') !== false, 'Saved SSH send settings must persist the configured outbound rate limit.');
 

@@ -6,12 +6,23 @@ SYNC_SCRIPT="${PLUGIN_DIR}/scripts/sync-cron.sh"
 MIGRATOR_RECOVERY_STATE="/boot/config/plugins/zfs.snapsync/dataset_migrator/recovery.env"
 MIGRATOR_WORKER="/usr/local/sbin/zfs_snapsync_migrate_datasets"
 
-if [[ -x "$SYNC_SCRIPT" ]]; then
-  "$SYNC_SCRIPT" || true
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/scripts/private-storage-lib.sh"
+zfsas_require_stable_install
+
+# Report the refresh error even when independent recovery can still proceed.
+status=0
+"$SYNC_SCRIPT" || status=$?
+if (( status )); then
+  echo "SnapSync schedule refresh failed during disk mount (exit $status)." >&2
 fi
 
-if [[ -r "$MIGRATOR_RECOVERY_STATE" && -x "$MIGRATOR_WORKER" ]]; then
-  nohup "$MIGRATOR_WORKER" --recover-pending >/dev/null 2>&1 &
+if [[ -e "$MIGRATOR_RECOVERY_STATE" || -L "$MIGRATOR_RECOVERY_STATE" ]]; then
+  if [[ ! -f "$MIGRATOR_RECOVERY_STATE" || -L "$MIGRATOR_RECOVERY_STATE" || ! -r "$MIGRATOR_RECOVERY_STATE" || ! -x "$MIGRATOR_WORKER" ]]; then
+    echo 'Cannot start SnapSync migration recovery. Preserve the checkpoint and inspect the installed worker and permissions.' >&2
+    exit 1
+  fi
+  nohup "$MIGRATOR_WORKER" --recover-pending > /dev/null 2>> /var/log/zfs_snapsync_coordinator.log < /dev/null &
 fi
 
-exit 0
+exit "$status"

@@ -15,7 +15,7 @@ function zfsas_native_manual_send(string $snapshot, string $guid, string $destin
         if (!preg_match('/^[0-9]{1,20}$/D',$value)) { throw new RuntimeException('Incomplete dataset identity.'); }
         return $value;
     };
-    $revision = zfsas_config_revision('/boot/config/plugins/zfs.snapsync');
+    $revision = zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync')['revision'];
     if ($commandId === '') { $commandId='manual-'.hash('sha256',$snapshot.'#'.$guid.'|'.$destination.'|'.$revision.'|'.$purpose); }
     zfsas_coordinator_ensure();
     $existing = zfsas_coordinator_request(['action'=>'replication_receipt','commandId'=>$commandId]+$replication);
@@ -23,7 +23,7 @@ function zfsas_native_manual_send(string $snapshot, string $guid, string $destin
     if (!empty($existing['result']['found'])) { return $existing['result']['receipt']; }
     $names = explode("\n",trim(ZfsasReplicationInspection::command(['list','-H','-o','name','-r','-d','1','--',$parent])));
     if (!in_array($parent,$names,true)) { throw new RuntimeException('Receiver parent inventory is unavailable.'); }
-    if ($purpose === 'restore' && in_array($destination,$names,true)) { throw new InvalidArgumentException('Restore requires a new destination dataset below an existing parent.'); }
+    if ($purpose === 'restore' && in_array($destination,$names,true)) { throw new InvalidArgumentException('Restore requires a new destination dataset below an existing parent. For an interrupted Restore use Retry in Activity during this boot. After reboot keep the partial target intact and restore to a different new dataset.'); }
     if (in_array($destination,$names,true)) { $replication['destinationGuid']=$readGuid($destination); }
     else { $replication += ['createDestination'=>true,'destinationParentGuid'=>$readGuid($parent)]; }
     $request = ['action'=>'replication','commandId'=>$commandId,'replication'=>$replication,'revision'=>$revision,

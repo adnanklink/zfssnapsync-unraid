@@ -1,4 +1,8 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/private-storage-lib.sh
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/config-numbers.sh
 set -Eeuo pipefail
 umask 077
 
@@ -87,7 +91,9 @@ COUNT_DELETED_AGE=0
 COUNT_DELETED_DAILY=0
 COUNT_DELETED_WEEKLY=0
 COUNT_DELETED_SPACE=0
-COUNT_DELETED_ZERO_CHANGE=0
+COUNT_ALREADY=0
+COUNT_FAILED=0
+COUNT_DEFERRED=0
 COUNT_SKIPPED_HELD=0
 COUNT_SKIPPED_NON_RECLAIMABLE=0
 COUNT_SKIPPED_MISSING_DATASETS=0
@@ -121,8 +127,8 @@ declare -A DATASET_SNAPSHOT_METADATA_LOADED=()
 declare -A SNAPSHOT_USED_CACHE=()
 declare -A SNAPSHOT_WRITTEN_CACHE=()
 declare -A SNAPSHOT_USERREFS_CACHE=()
-declare -A SNAPSHOT_DAY_KEY_CACHE=()
-declare -A SNAPSHOT_WEEK_KEY_CACHE=()
+declare -A SNAPSHOT_DECISION=()
+declare -A SNAPSHOT_CLONES=()
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -241,19 +247,6 @@ load_config_file() {
 	done <"$path"
 }
 
-require_numeric_in_range() {
-	local name="$1"
-	local value="$2"
-	local min="$3"
-	local max="$4"
-
-	[[ "$value" =~ ^[0-9]+$ ]] || fail_config "${name} must be an integer." "Set ${name} to a whole number between ${min} and ${max}."
-
-	if ((value < min || value > max)); then
-		fail_config "${name} is out of range (${value})." "Set ${name} between ${min} and ${max}."
-	fi
-}
-
 ensure_existing_directory() {
 	local path="$1"
 	local label="$2"
@@ -360,21 +353,6 @@ clear_autosnapshot_active_marker() {
 	rm -f "$AUTOSNAPSHOT_ACTIVE_FILE" >/dev/null 2>&1 || true
 }
 
-send_operation_active_for_dataset() {
-	local dataset="$1"
-	local state_file line
-
-	[[ -d "$SEND_ACTIVITY_DIR" ]] || return 1
-
-	while IFS= read -r -d '' state_file; do
-		while IFS= read -r line; do
-			[[ "$line" == "$dataset" ]] && return 0
-		done <"$state_file"
-	done < <(find "$SEND_ACTIVITY_DIR" -maxdepth 1 -type f -name '*.datasets' -print0 2>/dev/null)
-
-	return 1
-}
-
 any_send_operation_active() {
     [[ "${AUTOSNAPSHOT_CLEANUP_LOCKED:-0}" == 1 ]] || return 0
     local pending
@@ -450,9 +428,6 @@ increment_delete_counter() {
 		;;
 	space_pressure)
 		COUNT_DELETED_SPACE=$((COUNT_DELETED_SPACE + 1))
-		;;
-	zero_change_housekeeping)
-		COUNT_DELETED_ZERO_CHANGE=$((COUNT_DELETED_ZERO_CHANGE + 1))
 		;;
 	esac
 }
@@ -577,30 +552,6 @@ coordinated_auto_mutation() {
     fi
 }
 
-# Convert "100G", "500MB", "2T", etc. into bytes (1024-based).
-threshold_to_bytes() {
-	local raw="$1"
-	local upper num unit
-
-	upper="$(echo "$raw" | tr '[:lower:]' '[:upper:]')"
-	upper="${upper%B}"
-
-	num="${upper%%[!0-9]*}"
-	unit="${upper#"$num"}"
-
-	if [[ -z "$num" || ! "$num" =~ ^[0-9]+$ ]]; then
-		fail_config "Bad threshold '$raw'." "Use thresholds like 500M, 100G, or 2T."
-	fi
-
-	case "$unit" in
-	K) echo $((num * 1024)) ;;
-	M) echo $((num * 1024 * 1024)) ;;
-	G) echo $((num * 1024 * 1024 * 1024)) ;;
-	T) echo $((num * 1024 * 1024 * 1024 * 1024)) ;;
-	*) fail_config "Bad unit in '$raw'." "Use K, M, G, or T (optional trailing B)." ;;
-	esac
-}
-
 get_pool_avail() {
 	local value
 	value="$(zfs list -o avail -H -p "$1" 2>/dev/null || true)"
@@ -610,7 +561,7 @@ get_pool_avail() {
 # "freeing" may be missing or "-". Treat as 0 if not numeric.
 get_pool_freeing() {
 	local value
-	value="$(zpool get -H -o value freeing "$1" 2>/dev/null || true)"
+	value="$(zpool get -H -p -o value freeing "$1" 2>/dev/null || true)"
 	[[ "$value" =~ ^[0-9]+$ ]] && echo "$value" || echo 0
 }
 
@@ -669,36 +620,6 @@ should_wait_for_post_delete_recheck() {
 	fi
 
 	return 0
-}
-
-wait_for_effective_avail_change() {
-	local pool="$1"
-	local baseline="$2"
-	local max_wait="$3"
-	local interval="$4"
-	local waited=0
-	local effective_now
-
-	while :; do
-		effective_now="$(get_pool_effective_avail "$pool")"
-		[[ -n "$effective_now" ]] || {
-			echo ""
-			return 1
-		}
-
-		if ((effective_now > baseline)); then
-			echo "$effective_now"
-			return 0
-		fi
-
-		if ((waited >= max_wait)); then
-			echo "$effective_now"
-			return 0
-		fi
-
-		sleep "$interval"
-		waited=$((waited + interval))
-	done
 }
 
 newline_set_contains() {
@@ -763,17 +684,6 @@ remember_protected_latest_snapshot() {
 	remember_newline_entry PROTECTED_LATEST_SNAPSHOTS "$snap" >/dev/null 2>&1 || true
 }
 
-record_low_space_unresolved_pool() {
-	local pool="$1"
-	local note="$2"
-
-	if remember_newline_entry LOW_SPACE_UNRESOLVED_POOLS "$pool"; then
-		COUNT_LOW_SPACE_UNRESOLVED=$((COUNT_LOW_SPACE_UNRESOLVED + 1))
-	fi
-
-	remember_newline_entry LOW_SPACE_UNRESOLVED_NOTES "$pool: $note" >/dev/null 2>&1 || true
-}
-
 load_active_leases() {
 	local line snap expires state
 
@@ -811,107 +721,28 @@ snapshot_is_protected_latest() {
 	newline_set_contains "$PROTECTED_LATEST_SNAPSHOTS" "$snap"
 }
 
-load_snapshot_property_maps() {
-	local dataset="$1"
-	# shellcheck disable=SC2034  # nameref targets are used by the caller
-	local -n used_ref="$2"
-	# shellcheck disable=SC2034  # nameref targets are used by the caller
-	local -n written_ref="$3"
-	# shellcheck disable=SC2034  # nameref targets are used by the caller
-	local -n userrefs_ref="$4"
-	local snap snap_created
-
-	used_ref=()
-	written_ref=()
-	userrefs_ref=()
-
-	load_dataset_snapshot_inventory "$dataset"
-
-	while IFS=$'\t' read -r snap snap_created; do
+load_dataset_snapshot_inventory() {
+	local dataset="$1" inventory snap created used written holds clones decision
+	local lines=""
+	[[ -z "${DATASET_SNAPSHOT_METADATA_LOADED[$dataset]:-}" ]] || return 0
+	inventory="$(php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php inventory \
+		"$dataset" "$PREFIX" "$KEEP_ALL_FOR_DAYS" "$KEEP_DAILY_UNTIL_DAYS" "$KEEP_WEEKLY_UNTIL_DAYS" "$NOW_EPOCH")" || return 1
+	while IFS=$'\t' read -r snap created used written holds clones decision; do
 		[[ -n "$snap" ]] || continue
-		# shellcheck disable=SC2034  # nameref write consumed by caller
-		used_ref["$snap"]="${SNAPSHOT_USED_CACHE[$snap]:-0}"
-		# shellcheck disable=SC2034  # nameref write consumed by caller
-		written_ref["$snap"]="${SNAPSHOT_WRITTEN_CACHE[$snap]:-0}"
-		# shellcheck disable=SC2034  # nameref write consumed by caller
-		userrefs_ref["$snap"]="${SNAPSHOT_USERREFS_CACHE[$snap]:-0}"
-	done <<<"${LOW_SPACE_DATASET_SNAPSHOT_LINES[$dataset]}"
-}
-
-load_dataset_snapshot_metadata_cache() {
-	local dataset="$1"
-	local metadata inventory snap property value snap_created asc_lines="" desc_lines=""
-
-	if [[ -n "${DATASET_SNAPSHOT_METADATA_LOADED[$dataset]:-}" ]]; then
-		return 0
-	fi
-
-	inventory="$(zfs list -H -p -t snapshot -o name,creation -r "$dataset" 2>/dev/null | grep -F "@${PREFIX}" || true)"
-	metadata="$(zfs get -H -p -o name,property,value -t snapshot -r used,written,userrefs "$dataset" 2>/dev/null | grep -F "@${PREFIX}" || true)"
-
-	while IFS=$'\t' read -r snap snap_created; do
-		[[ -n "$snap" && -n "$snap_created" ]] || continue
-		asc_lines+="${snap}"$'\t'"${snap_created}"$'\n'
+		[[ "$snap" == "$dataset@$PREFIX"* && -n "$decision" ]] || return 1
+		SNAPSHOT_USED_CACHE["$snap"]="$used"
+		SNAPSHOT_WRITTEN_CACHE["$snap"]="$written"
+		SNAPSHOT_USERREFS_CACHE["$snap"]="$holds"
+		SNAPSHOT_CLONES["$snap"]="$clones"
+		SNAPSHOT_DECISION["$snap"]="$decision"
+		lines+="$snap"$'\t'"$created"$'\n'
+		if [[ "$decision" == newest ]]; then remember_protected_latest_snapshot "$snap"; fi
 	done <<<"$inventory"
-
-	if [[ -n "$asc_lines" ]]; then
-		asc_lines="$(printf '%s' "$asc_lines" | LC_ALL=C sort -t $'\t' -k2,2n || true)"
-		desc_lines="$(printf '%s' "$asc_lines" | LC_ALL=C sort -t $'\t' -k2,2nr || true)"
-	fi
-
-	while IFS=$'\t' read -r snap property value; do
-		[[ -n "$snap" && -n "$property" ]] || continue
-		case "$property" in
-		used)
-			SNAPSHOT_USED_CACHE["$snap"]="$value"
-			;;
-		written)
-			SNAPSHOT_WRITTEN_CACHE["$snap"]="$value"
-			;;
-		userrefs)
-			SNAPSHOT_USERREFS_CACHE["$snap"]="$value"
-			;;
-		esac
-	done <<<"$metadata"
-
-	LOW_SPACE_DATASET_SNAPSHOT_LINES["$dataset"]="$asc_lines"
-	LOW_SPACE_DATASET_SNAPSHOT_LINES_DESC["$dataset"]="$desc_lines"
-	LOW_SPACE_DATASET_GENERATION["$dataset"]=${LOW_SPACE_DATASET_GENERATION["$dataset"]:-0}
+	LOW_SPACE_DATASET_SNAPSHOT_LINES["$dataset"]="$(printf '%s' "$lines" | tac)"
+	LOW_SPACE_DATASET_SNAPSHOT_LINES_DESC["$dataset"]="$lines"
+	LOW_SPACE_DATASET_GENERATION["$dataset"]=${LOW_SPACE_DATASET_GENERATION[$dataset]:-0}
 	LOW_SPACE_DATASET_REFRESH_GENERATION["$dataset"]=-1
 	DATASET_SNAPSHOT_METADATA_LOADED["$dataset"]=1
-}
-
-load_dataset_snapshot_inventory() {
-	local dataset="$1"
-	load_dataset_snapshot_metadata_cache "$dataset"
-}
-
-snapshot_day_key_for_epoch() {
-	local epoch="$1"
-	local key="${SNAPSHOT_DAY_KEY_CACHE[$epoch]:-}"
-
-	if [[ -n "$key" ]]; then
-		printf '%s' "$key"
-		return 0
-	fi
-
-	key="$(date -d @"$epoch" +%Y-%m-%d)"
-	SNAPSHOT_DAY_KEY_CACHE["$epoch"]="$key"
-	printf '%s' "$key"
-}
-
-snapshot_week_key_for_epoch() {
-	local epoch="$1"
-	local key="${SNAPSHOT_WEEK_KEY_CACHE[$epoch]:-}"
-
-	if [[ -n "$key" ]]; then
-		printf '%s' "$key"
-		return 0
-	fi
-
-	key="$(date -d @"$epoch" +%Y-%W)"
-	SNAPSHOT_WEEK_KEY_CACHE["$epoch"]="$key"
-	printf '%s' "$key"
 }
 
 refresh_dataset_cleanup_candidate() {
@@ -1008,7 +839,7 @@ mark_cleanup_candidates_dirty_for_snapshot() {
 
 	for pair in "${pairs[@]}"; do
 		pair_dataset="${pair%:*}"
-		if dataset_is_within_scope "$actual_dataset" "$pair_dataset"; then
+		if [[ "$actual_dataset" == "$pair_dataset" ]]; then
 			mark_dataset_cleanup_candidate_dirty "$pair_dataset"
 		fi
 	done
@@ -1049,6 +880,7 @@ snapshot_protection_reason() {
 	local userrefs_raw="${2:-0}"
 	local userrefs
 
+	if [[ "${SNAPSHOT_CLONES[$snap]:--}" != "-" ]]; then echo "cloned"; return 0; fi
 	if known_replication_checkpoint "$snap"; then echo "replication checkpoint"; return 0; fi
 	userrefs="$(snapshot_numeric_property "$userrefs_raw" 0)"
 
@@ -1173,14 +1005,6 @@ remember_pool_name() {
 	done
 
 	pool_names+=("$pool")
-}
-
-get_dataset_avail() {
-	local dataset="$1"
-	local value
-
-	value="$(zfs get -H -p -o value available "$dataset" 2>/dev/null || zfs list -o avail -H -p "$dataset" 2>/dev/null || true)"
-	[[ "$value" =~ ^[0-9]+$ ]] && echo "$value" || echo ""
 }
 
 dataset_exists() {
@@ -1408,6 +1232,7 @@ find_oldest_reclaimable_snapshot_for_constraints() {
 
 	for pair in "${pairs[@]}"; do
 		candidate_ds="${pair%:*}"
+		if [[ "${pair##*:}" == 0 ]]; then continue; fi
 		if ! candidate_affects_any_constraint "$candidate_ds" "$constraints_var_name"; then
 			continue
 		fi
@@ -1450,25 +1275,6 @@ set_low_space_unresolved_state() {
 	else
 		COUNT_LOW_SPACE_UNRESOLVED=0
 	fi
-}
-
-pick_oldest_snapshot() {
-	local snapshot_lines="$1"
-
-	# Find the minimum creation epoch without sort|head to avoid SIGPIPE exits
-	# under "set -o pipefail" when only the first row is needed.
-	printf '%s\n' "$snapshot_lines" | awk -F '\t' '
-    NF >= 2 && $2 ~ /^[0-9]+$/ {
-      if (!found || $2 < min_epoch) {
-        min_epoch = $2
-        oldest_snap = $1
-        found = 1
-      }
-    }
-    END {
-      if (found) print oldest_snap
-    }
-  '
 }
 
 prune_log_to_last_runs() {
@@ -1528,7 +1334,9 @@ write_run_summary() {
 		echo "Duration: ${duration_seconds}s"
 		echo "Mode: ${RUN_MODE}"
 
-		if ((exit_code == 0)); then
+		if ((exit_code == 0 && COUNT_SKIPPED_MISSING_DATASETS + COUNT_FAILED + COUNT_DEFERRED > 0)); then
+			echo "Result: Partial coverage"
+		elif ((exit_code == 0)); then
 			echo "Result: Success"
 		else
 			echo "Result: Failed (exit code ${exit_code})"
@@ -1549,7 +1357,8 @@ write_run_summary() {
 		echo "  Deleted by daily consolidation: ${COUNT_DELETED_DAILY}"
 		echo "  Deleted by weekly consolidation: ${COUNT_DELETED_WEEKLY}"
 		echo "  Deleted by low-space cleanup: ${COUNT_DELETED_SPACE}"
-		echo "  Deleted as zero-change housekeeping: ${COUNT_DELETED_ZERO_CHANGE}"
+		echo "Inventory failures: ${COUNT_FAILED}"
+		echo "Deferred creations: ${COUNT_DEFERRED}"
 		echo "Skipped because held or leased: ${COUNT_SKIPPED_HELD}"
 			echo "Skipped because snapshot had no immediate reclaim path: ${COUNT_SKIPPED_NON_RECLAIMABLE}"
 		echo "Configured datasets skipped because missing: ${COUNT_SKIPPED_MISSING_DATASETS}"
@@ -1623,11 +1432,10 @@ acquire_lock() {
 	fi
 
     AUTOSNAPSHOT_OWNS_LOCK=1
-    mkdir -p /tmp/zfs-snapsync-ops
-    chown nobody:users /tmp/zfs-snapsync-ops 2>/dev/null || true
-    exec 199>/tmp/zfs-snapsync-ops/auto-cleanup.lock
-    chmod 0660 /tmp/zfs-snapsync-ops/auto-cleanup.lock
-    chown nobody:users /tmp/zfs-snapsync-ops/auto-cleanup.lock 2>/dev/null || true
+    zfsas_private_dir /tmp/zfs-snapsync-ops || fail_config "Cannot secure runtime." "Check SnapSync directory permissions."
+    zfsas_safe_runtime_file /tmp/zfs-snapsync-ops/auto-cleanup.lock || fail_config "Unsafe cleanup lock." "Check SnapSync directory permissions."
+    exec 199>>/tmp/zfs-snapsync-ops/auto-cleanup.lock
+    chmod 0600 /tmp/zfs-snapsync-ops/auto-cleanup.lock
     AUTOSNAPSHOT_CLEANUP_LOCKED=0
     if flock -n -x 199; then AUTOSNAPSHOT_CLEANUP_LOCKED=1; fi
 	rm -f "$STOP_REQUEST_FILE" "$ACTIVE_CHILD_PID_FILE" >/dev/null 2>&1 || true
@@ -1638,120 +1446,39 @@ acquire_lock() {
 # Time-based retention cleanup for one dataset
 # -----------------------------------------------------------------------------
 time_clean_dataset() {
-	local ds="$1"
+	local ds="$1" snap_name snap_created decision protection_reason
 	log "Time-based cleanup for dataset: $ds"
-
-	if any_send_operation_active; then
-		log "  Skipping cleanup for $ds because a ZFS send is active. Snapshot creation will still be allowed later in this run."
-		return 0
-	fi
-
-	# Output format: name<TAB>creation_epoch (newest first)
-	local snaps
-	local protection_reason written_raw written_bytes userrefs_raw used_raw used_bytes
-	local zero_change_anchor=""
-	local latest_snapshot=""
-	load_dataset_snapshot_inventory "$ds"
-	snaps="${LOW_SPACE_DATASET_SNAPSHOT_LINES_DESC[$ds]}"
-
-	if [[ -z "$snaps" ]]; then
-		log "  No ${PREFIX} snapshots found."
-		return 0
-	fi
-
-	# Keep seen day/week keys in newline-delimited sets for broad Bash compatibility.
-	local kept_day=$'\n'
-	local kept_week=$'\n'
-
 	while IFS=$'\t' read -r snap_name snap_created; do
-		[[ -z "$snap_name" || -z "$snap_created" ]] && continue
-
-		written_raw="${SNAPSHOT_WRITTEN_CACHE[$snap_name]:-}"
-		written_bytes="$(snapshot_numeric_property "$written_raw" -1)"
-		used_raw="${SNAPSHOT_USED_CACHE[$snap_name]:-0}"
-		used_bytes="$(snapshot_numeric_property "$used_raw" 0)"
-		userrefs_raw="${SNAPSHOT_USERREFS_CACHE[$snap_name]:-0}"
-		protection_reason="$(snapshot_protection_reason "$snap_name" "$userrefs_raw" || true)"
-
-		if [[ -z "$latest_snapshot" ]]; then
-			latest_snapshot="$snap_name"
-			remember_protected_latest_snapshot "$snap_name"
-			if ((written_bytes == 0)); then
-				zero_change_anchor="$snap_name"
-			else
-				zero_change_anchor=""
-			fi
-			log "  Keeping newest autosnapshot: $snap_name"
+		[[ -n "$snap_name" ]] || continue
+		decision="${SNAPSHOT_DECISION[$snap_name]}"
+		case "$decision" in
+			newest) log "  Keeping newest autosnapshot: $snap_name"; continue ;;
+			age_window|daily_consolidation|weekly_consolidation) ;;
+			*) continue ;;
+		esac
+		protection_reason="$(snapshot_protection_reason "$snap_name" "${SNAPSHOT_USERREFS_CACHE[$snap_name]}" || true)"
+		if [[ -n "$protection_reason" ]]; then
+			log "  Keeping expired snapshot because it is ${protection_reason}: $snap_name"
+			record_skipped_held_snapshot "$snap_name"
 			continue
 		fi
+		log "  Deleting ($decision): $snap_name"
+		do_destroy "$snap_name" "$decision"
+	done <<<"${LOW_SPACE_DATASET_SNAPSHOT_LINES_DESC[$ds]}"
+}
 
-		if ((written_bytes == 0)); then
-			if [[ -n "$zero_change_anchor" ]]; then
-				if [[ -n "$protection_reason" ]]; then
-					log "  Keeping zero-change duplicate because it is ${protection_reason}: $snap_name"
-					record_skipped_held_snapshot "$snap_name"
-				else
-					log "  Deleting zero-change duplicate: $snap_name (used=${used_bytes})"
-					do_destroy "$snap_name" "zero_change_housekeeping"
-				fi
-				continue
-			fi
-			zero_change_anchor="$snap_name"
-		else
-			zero_change_anchor=""
-		fi
-
-		local age=$((NOW_EPOCH - snap_created))
-
-		if ((age > KEEP_WEEKLY_UNTIL_SECONDS)); then
-			if [[ -n "$protection_reason" ]]; then
-				log "  Keeping expired snapshot because it is ${protection_reason}: $snap_name"
-				record_skipped_held_snapshot "$snap_name"
-			else
-				log "  Deleting (older than ${KEEP_WEEKLY_UNTIL_DAYS}d): $snap_name"
-				do_destroy "$snap_name" "age_window"
-			fi
-			continue
-		fi
-
-		if ((age > KEEP_DAILY_UNTIL_SECONDS)); then
-			local week_key
-			week_key="$(snapshot_week_key_for_epoch "$snap_created")"
-			if [[ "$kept_week" != *$'\n'"$week_key"$'\n'* ]]; then
-				kept_week+="$week_key"$'\n'
-				log "  Keeping weekly latest: $snap_name"
-			else
-				if [[ -n "$protection_reason" ]]; then
-					log "  Keeping weekly duplicate because it is ${protection_reason}: $snap_name"
-					record_skipped_held_snapshot "$snap_name"
-				else
-					log "  Deleting weekly duplicate: $snap_name"
-					do_destroy "$snap_name" "weekly_consolidation"
-				fi
-			fi
-			continue
-		fi
-
-		if ((age > KEEP_ALL_FOR_SECONDS)); then
-			local day_key
-			day_key="$(snapshot_day_key_for_epoch "$snap_created")"
-			if [[ "$kept_day" != *$'\n'"$day_key"$'\n'* ]]; then
-				kept_day+="$day_key"$'\n'
-				log "  Keeping daily latest: $snap_name"
-			else
-				if [[ -n "$protection_reason" ]]; then
-					log "  Keeping daily duplicate because it is ${protection_reason}: $snap_name"
-					record_skipped_held_snapshot "$snap_name"
-				else
-					log "  Deleting daily duplicate: $snap_name"
-					do_destroy "$snap_name" "daily_consolidation"
-				fi
-			fi
-			continue
-		fi
-
-		log "  Keeping recent: $snap_name"
-	done <<<"$snaps"
+finish_coverage() {
+	local uncovered=$((COUNT_SKIPPED_MISSING_DATASETS + COUNT_FAILED + COUNT_DEFERRED))
+	assert_captured_config_current
+	if [[ "${ZFSAS_INDIVIDUAL_AUTO:-0}" == 1 ]]; then
+		php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php coverage \
+			"$((AUTO_MUTATION_SEQUENCE+1))" "$DRY_RUN" "$RUN_DATASET_COUNT" "$COUNT_CREATED" \
+			"$COUNT_ALREADY" "$COUNT_SKIPPED_MISSING_DATASETS" "$COUNT_FAILED" "$COUNT_DEFERRED"
+	fi
+	if (( !DRY_RUN && COUNT_CREATED + COUNT_ALREADY == 0 )); then
+		die "No selected dataset received a verified snapshot. Check inventory and free space."
+	fi
+	if ((uncovered)); then log "Incomplete coverage: $uncovered configured datasets were skipped."; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -1818,14 +1545,18 @@ if [[ -z "$LOG_FILE" || -z "$SUMMARY_LOG_FILE" ]]; then
 	fail_config "Log file paths are empty." "Set valid paths for LOG_FILE and SUMMARY_LOG_FILE."
 fi
 
-require_numeric_in_range "KEEP_LOG_RUNS" "$KEEP_LOG_RUNS" 1 50
-require_numeric_in_range "DEBUG_LOG_MAX_BYTES" "$DEBUG_LOG_MAX_BYTES" 65536 8388608
-require_numeric_in_range "DEBUG_LOG_ARCHIVE_MAX_BYTES" "$DEBUG_LOG_ARCHIVE_MAX_BYTES" 131072 16777216
-require_numeric_in_range "KEEP_ALL_FOR_DAYS" "$KEEP_ALL_FOR_DAYS" 1 36500
-require_numeric_in_range "KEEP_DAILY_UNTIL_DAYS" "$KEEP_DAILY_UNTIL_DAYS" 2 36500
-require_numeric_in_range "KEEP_WEEKLY_UNTIL_DAYS" "$KEEP_WEEKLY_UNTIL_DAYS" 3 36500
-require_numeric_in_range "POST_DELETE_RECHECK_WAIT_SECONDS" "$POST_DELETE_RECHECK_WAIT_SECONDS" 0 300
-require_numeric_in_range "POST_DELETE_RECHECK_INTERVAL_SECONDS" "$POST_DELETE_RECHECK_INTERVAL_SECONDS" 1 60
+validate_number() {
+	zfsas_decimal_setting "$1" "$2" "$3" || fail_config "$1 must be an integer between $2 and $3." "Correct $1 in settings."
+}
+
+validate_number KEEP_LOG_RUNS 1 50
+validate_number DEBUG_LOG_MAX_BYTES 65536 8388608
+validate_number DEBUG_LOG_ARCHIVE_MAX_BYTES 131072 16777216
+validate_number KEEP_ALL_FOR_DAYS 1 36500
+validate_number KEEP_DAILY_UNTIL_DAYS 2 36500
+validate_number KEEP_WEEKLY_UNTIL_DAYS 3 36500
+validate_number POST_DELETE_RECHECK_WAIT_SECONDS 0 300
+validate_number POST_DELETE_RECHECK_INTERVAL_SECONDS 1 60
 
 if ((POST_DELETE_RECHECK_INTERVAL_SECONDS > POST_DELETE_RECHECK_WAIT_SECONDS && POST_DELETE_RECHECK_WAIT_SECONDS > 0)); then
 	fail_config "POST_DELETE_RECHECK_INTERVAL_SECONDS is longer than POST_DELETE_RECHECK_WAIT_SECONDS." "Lower the recheck interval or increase the total wait window."
@@ -1847,40 +1578,18 @@ if [[ "${ZFSAS_INDIVIDUAL_AUTO:-0}" == 1 ]]; then
 fi
 zfsas_log_prepare_for_append "$LOG_FILE" "$LOG_ARCHIVE_FILE" "$DEBUG_LOG_MAX_BYTES" 500 20 "$DEBUG_LOG_ARCHIVE_MAX_BYTES" || true
 
-IFS=',' read -r -a raw_pairs <<<"$DATASETS"
+# Eligibility and pressure use the same decimal targets as settings and the
+# execution worker. Capture the producer exit status before reading any rows.
+targets="$(php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php targets <<<"$DATASETS")" ||
+    fail_config "Invalid Auto selection or free-space target." "Check each dataset and its threshold in settings."
 declare -a pairs=()
-for raw_pair in "${raw_pairs[@]}"; do
-	pair="$(trim "$raw_pair")"
-	[[ -z "$pair" ]] && continue
-
-	if [[ "$pair" != *:* ]]; then
-		fail_config "Bad DATASETS entry '$pair'." "Each entry must look like dataset:threshold (example: tank/media:100G)."
-	fi
-
-	ds="$(trim "${pair%:*}")"
-	thresh="$(trim "${pair##*:}")"
-
-	if [[ -z "$ds" || -z "$thresh" ]]; then
-		fail_config "Bad DATASETS entry '$pair'." "Each entry must include both dataset and threshold."
-	fi
-
-	if [[ ! "$ds" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
-		fail_config "Dataset name '$ds' contains unsupported characters." "Use standard ZFS dataset paths like pool/name or pool/path/name."
-	fi
-
-	pairs+=("$ds:$thresh")
-done
-
+if [[ -n "$targets" ]]; then mapfile -t pairs <<<"$targets"; fi
 if ((${#pairs[@]} == 0)); then
 	fail_config "No datasets are configured." "Select at least one dataset in settings, then save."
 fi
 RUN_DATASET_COUNT="${#pairs[@]}"
 
 NOW_EPOCH="$(date +%s)"
-KEEP_ALL_FOR_SECONDS=$((KEEP_ALL_FOR_DAYS * 86400))
-KEEP_DAILY_UNTIL_SECONDS=$((KEEP_DAILY_UNTIL_DAYS * 86400))
-KEEP_WEEKLY_UNTIL_SECONDS=$((KEEP_WEEKLY_UNTIL_DAYS * 86400))
-
 load_active_leases
 
 log "${LOG_RUN_MARKER} ts=$(date +'%Y-%m-%d %H:%M:%S %Z') pid=$$ mode=${RUN_MODE}"
@@ -1896,20 +1605,31 @@ fi
 declare -a active_pairs=()
 for pair in "${pairs[@]}"; do
 	ds="${pair%:*}"
-	if dataset_exists "$ds"; then
-		active_pairs+=("$pair")
+	if ! dataset_exists "$ds"; then
+		# A failed lookup is not evidence of absence. Require a complete
+		# independent listing before recording a missing dataset.
+		if all_names="$(zfs list -H -o name -t filesystem,volume)" && [[ -n "$all_names" ]] &&
+			! grep -Fxq -- "$ds" <<<"$all_names"; then
+			log "Configured dataset '${ds}' no longer exists; skipping it for this run."
+			record_skipped_missing_dataset "$ds"
+		else
+			log "Dataset inventory unavailable for $ds."
+			COUNT_FAILED=$((COUNT_FAILED + 1))
+		fi
 		continue
 	fi
-
-	log "Configured dataset '${ds}' no longer exists; skipping it for this run."
-	record_skipped_missing_dataset "$ds" >/dev/null 2>&1 || true
+	if ! load_dataset_snapshot_inventory "$ds"; then
+		log "Snapshot inventory unavailable for $ds."
+		COUNT_FAILED=$((COUNT_FAILED + 1))
+		continue
+	fi
+	active_pairs+=("$pair")
 done
 pairs=("${active_pairs[@]}")
 RUN_ACTIVE_DATASET_COUNT="${#pairs[@]}"
 
 if ((${#pairs[@]} == 0)); then
-	log "No configured datasets currently exist; nothing to snapshot."
-	log "Snapshot management complete."
+	finish_coverage
 	exit 0
 fi
 
@@ -1956,8 +1676,8 @@ DATASET_SNAPSHOT_METADATA_LOADED=()
 SNAPSHOT_USED_CACHE=()
 SNAPSHOT_WRITTEN_CACHE=()
 SNAPSHOT_USERREFS_CACHE=()
-SNAPSHOT_DAY_KEY_CACHE=()
-SNAPSHOT_WEEK_KEY_CACHE=()
+SNAPSHOT_DECISION=()
+SNAPSHOT_CLONES=()
 
 if (( cleanup_deferred_for_send == 0 )); then
 	while :; do
@@ -1972,9 +1692,8 @@ if (( cleanup_deferred_for_send == 0 )); then
 		for pair in "${pairs[@]}"; do
 			abort_if_stop_requested
 			ds="${pair%:*}"
-			thresh="${pair##*:}"
+			min_free="${pair##*:}"
 			pool="${ds%%/*}"
-			min_free="$(threshold_to_bytes "$thresh")"
 			declare -a active_constraints=()
 
 			if ! get_dataset_active_constraints "$ds" simulated_constraint_reclaimed_bytes effective_avail active_constraints; then
@@ -2093,6 +1812,7 @@ for pair in "${pairs[@]}"; do
 	abort_if_stop_requested
 	ds="${pair%:*}"
 	if [[ -n "$AUTO_COMPLETED_DATASETS" ]] && newline_set_contains $'\n'"$AUTO_COMPLETED_DATASETS"$'\n' "$ds"; then
+		COUNT_ALREADY=$((COUNT_ALREADY + 1))
 		log "Keeping the verified snapshot already created for $ds in this occurrence."
 		continue
 	fi
@@ -2110,6 +1830,7 @@ for pair in "${pairs[@]}"; do
 		fi
 	done <<<"$(emit_newline_entries "$LOW_SPACE_UNRESOLVED_POOLS")"
 	if [[ -n "$skip_create_for" ]]; then
+		COUNT_DEFERRED=$((COUNT_DEFERRED + 1))
 		log "Skipping snapshot create for $ds because low-space dataset $skip_create_for still cannot be helped by deleting any managed snapshots."
 		continue
 	fi
@@ -2118,4 +1839,5 @@ for pair in "${pairs[@]}"; do
 	do_snapshot "$new_snap"
 done
 
+finish_coverage
 log "Snapshot management complete."

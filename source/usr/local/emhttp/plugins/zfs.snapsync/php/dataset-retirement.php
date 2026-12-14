@@ -11,7 +11,8 @@ try{
         if(!zfsas_validate_csrf_token($error))zfsas_emit_marked_json(['ok'=>false,'error'=>$error],403);
     }
     $request=['action'=>'retirement_'.$action];
-    foreach(['dataset','token'] as $key)if(isset($input[$key])){if(!is_string($input[$key]))throw new InvalidArgumentException('Invalid request.');$request[$key]=$input[$key];}
+    if($action==='submit') $request['selectedCount']=filter_var($input['selectedCount'] ?? null,FILTER_VALIDATE_INT);
+    foreach(['dataset','token','reviewId'] as $key)if(isset($input[$key])){if(!is_string($input[$key]))throw new InvalidArgumentException('Invalid request.');$request[$key]=$input[$key];}
     foreach(['destinations','included','excluded'] as $key)if(isset($input[$key]))$request[$key]=json_decode($input[$key],true,16,JSON_THROW_ON_ERROR);
     $request['confirm']=($input['confirm'] ?? '')==='1';$request['offset']=max(0,(int)($input['offset'] ?? 0));
     $reply=zfsas_service_request($request);

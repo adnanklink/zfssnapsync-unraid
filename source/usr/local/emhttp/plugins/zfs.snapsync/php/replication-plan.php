@@ -1,14 +1,20 @@
 <?php
+require_once __DIR__ . "/space-target.php";
 require_once __DIR__ . '/replication-inspection.php';
+
+function zfsas_replication_require_executable(array $inspection): void
+{
+    if (!in_array($inspection['mode'] ?? '', ['full','incremental','resume','already_received'],true)) {
+        throw new InvalidArgumentException('Full receive requires explicit admission of a new receiver. Existing datasets will not be replaced.');
+    }
+}
 
 /** Build a frozen graph; publishing it atomically registers all snapshot references. */
 function zfsas_replication_plan(array $request, array $inspection, string $revision, string $rateLimit = '0', ?array $receiverCapture = null): array
 {
     ZfsasReplicationInspection::validate($request);
     if (!preg_match('/^[a-f0-9]{64}$/D', $revision)) { throw new InvalidArgumentException('Captured configuration revision required.'); }
-    if (!in_array($inspection['mode'] ?? '', ['full','incremental','resume','already_received'], true)) {
-        throw new InvalidArgumentException('Full receive requires explicit admission of a new receiver; existing datasets will not be replaced.');
-    }
+    zfsas_replication_require_executable($inspection);
     if (empty($request['createDestination'])) { $request['destinationGuid'] = $inspection['destinationDatasetGuid']; }
     if (!preg_match('/^(?:0|[1-9][0-9]*[bBkKmMgG]?)$/D',$rateLimit)) { throw new InvalidArgumentException('Invalid captured transfer rate.'); }
     $parameters = ['endpoint'=>ZfsasEndpointIdentity::validate($inspection['receiverEndpoint'] ?? 'local'),'rateLimit'=>$rateLimit,'replication'=>$request, 'inspection'=>$inspection, 'revision'=>$revision];
@@ -123,8 +129,5 @@ function zfsas_replication_resume_token(array $parameters, ?callable $readReceiv
 
 function zfsas_replication_space_floor(string $value): int
 {
-    if(!preg_match('/^([0-9]+)([KMGT])$/D',$value,$match)||strlen($match[1])>15){throw new InvalidArgumentException('Invalid destination free-space target.');}
-    $factor=['K'=>1024,'M'=>1048576,'G'=>1073741824,'T'=>1099511627776][$match[2]];
-    if((int)$match[1]>intdiv(PHP_INT_MAX-1000000000000000000,$factor)){throw new InvalidArgumentException('Destination free-space target is too large.');}
-    return (int)$match[1]*$factor;
+    return zfsas_space_target($value)['bytes'] ?? throw new InvalidArgumentException('Invalid destination free-space target.');
 }

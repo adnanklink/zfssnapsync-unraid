@@ -26,6 +26,15 @@ $candidates = array_values(array_filter($plan, fn($item) => $item['candidate']))
 check(count($candidates) === 1 && $candidates[0]['snapshot'] === $small[6]['snapshot'], 'Cleanup did not protect metadata, holds, clones, bases, transfers, newest or nonzero Written');
 $small[6]['pendingDelete'] = true;
 check(!array_filter(zfsas_sm_cleanup_plan($small, 'zero_change', zfsas_auto_defaults(), 2000), fn($item) => $item['candidate']), 'Pending delete included');
+$sameSecond=array_slice($rows,0,3);
+foreach ($sameSecond as &$row) { $row['createdEpoch']=1000; $row['writtenBytes']=0; } unset($row);
+$plan=zfsas_sm_cleanup_plan($sameSecond,'zero_change',zfsas_auto_defaults(),2000);
+check(!$plan[0]['candidate'] && $plan[0]['snapshot']===$sameSecond[2]['snapshot'] && $plan[1]['candidate'],'Name tie-break displaced the actual newest snapshot');
+$sameSecond[1]['origin']='other';
+check(!array_filter(zfsas_sm_cleanup_plan($sameSecond,'zero_change',zfsas_auto_defaults(),2000),fn($r)=>$r['candidate']),'Manual snapshot failed to break adjacency');
+$sameSecond[1]['createtxg']='';
+try { zfsas_sm_cleanup_plan($sameSecond,'zero_change',zfsas_auto_defaults(),2000); throw new RuntimeException('Ambiguous creation order accepted'); }
+catch (InvalidArgumentException $expected) {}
 check(zfsas_sm_retention_week(strtotime('2021-01-01 UTC')) === '2021-00', 'Retention calendar week mismatch');
 $batch = zfsas_sm_new_batch('tank/data', 'hold');
 $batch['items'] = [['snapshot' => $rows[0]['snapshot'], 'guid' => 'different', 'identity' => $rows[0]['snapshot'] . '#different', 'state' => 'queued']];

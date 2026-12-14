@@ -1,43 +1,39 @@
 <?php
 require_once __DIR__.'/replication-inspection.php';
 require_once __DIR__.'/send-helpers.php';
+require_once __DIR__.'/replication-receiver-context.php';
 require_once __DIR__.'/snapshot-cleanup.php';
 
-/** Re-evaluate the established retention ordering against the gated inventory. */
+/** The policy driver, dry run and mutation worker share the exact same ordering. */
+function zfsas_auto_history(array $rows,string $dataset,array $auto,int $now): array
+{
+    $days=zfsas_retention_days($auto);
+    $prefix=$dataset.'@'.$auto['PREFIX'];
+    $rows=array_filter($rows,static fn($name)=>str_starts_with($name,$prefix),ARRAY_FILTER_USE_KEY);
+    zfsas_order_snapshot_history($rows,'txg');
+    $anchors=[];$first=true;
+    foreach ($rows as &$row) {
+        $row['decision']=$first?'newest':zfsas_retention_reason((int)$row['created'],$now,$days,$anchors);
+        $first=false;
+    }
+    unset($row);
+    return $rows;
+}
+
 function zfsas_auto_policy_candidate(array $rows,array $proposal,array $auto): bool
 {
-    $prefix=$auto['PREFIX'];
-    $rows=array_filter($rows,static fn($row,$name)=>str_starts_with(explode('@',$name)[1],$prefix),ARRAY_FILTER_USE_BOTH);
-    uksort($rows,static fn($a,$b)=>(int)$rows[$b]['created']<=>(int)$rows[$a]['created'] ?: strcmp($a,$b));
-    $newest=array_key_first($rows);
-    if($newest===$proposal['snapshot'] || $newest===null)return false;
-    if($proposal['reason']==='space_pressure') {
-        $ascending=$rows;uksort($ascending,static fn($a,$b)=>(int)$rows[$a]['created']<=>(int)$rows[$b]['created'] ?: strcmp($a,$b));
-        $start=null;
-        foreach($ascending as $name=>$row) {
-            if($name===$newest || $row['holds']!=='0' || $row['clones']!=='-') {$start=null;continue;}
-            $start ??= $name;
-            if(ctype_digit($row['used']) && (int)$row['used']>0)return $start===$proposal['snapshot'];
-        }
-        return false;
+    $rows=zfsas_auto_history($rows,$proposal['policyDataset'],$auto,time());
+    $snapshot=$proposal['snapshot'];
+    if (!isset($rows[$snapshot]) || $rows[$snapshot]['decision']==='newest') return false;
+    if ($proposal['reason']!=='space_pressure') {
+        return in_array($proposal['reason'],['age_window','daily_consolidation','weekly_consolidation'],true)
+            && $rows[$snapshot]['decision']===$proposal['reason'];
     }
-    $zero=false;$days=[];$weeks=[];$now=time();
-    foreach($rows as $name=>$row) {
-        $written=$row['written'];$reason='';
-        if($name===$newest){$zero=$written==='0';continue;}
-        if($written==='0' && $zero) {$reason='zero_change_housekeeping';}
-        else {
-            $zero=$written==='0';$age=$now-(int)$row['created'];
-            if($age>(int)$auto['KEEP_WEEKLY_UNTIL_DAYS']*86400)$reason='age_window';
-            elseif($age>(int)$auto['KEEP_DAILY_UNTIL_DAYS']*86400) {
-                $key=zfsas_sm_retention_week((int)$row['created']);
-                if(isset($weeks[$key]))$reason='weekly_consolidation';$weeks[$key]=true;
-            } elseif($age>(int)$auto['KEEP_ALL_FOR_DAYS']*86400) {
-                $key=date('Y-m-d',(int)$row['created']);
-                if(isset($days[$key]))$reason='daily_consolidation';$days[$key]=true;
-            }
-        }
-        if($name===$proposal['snapshot'])return $reason===$proposal['reason'];
+    $start=null;
+    foreach (array_reverse($rows,true) as $name=>$row) {
+        if ($row['decision']==='newest' || $row['holds']!=='0' || $row['clones']!=='-') { $start=null; continue; }
+        $start ??= $name;
+        if (ctype_digit($row['used']) && (int)$row['used']>0) return $start===$snapshot;
     }
     return false;
 }
@@ -45,7 +41,7 @@ function zfsas_auto_policy_candidate(array $rows,array $proposal,array $auto): b
 function zfsas_auto_inventory(string $dataset,?callable $read=null): array
 {
     $read ??= [ZfsasReplicationInspection::class,'command'];
-    $text=$read(['list','-H','-p','-t','snapshot','-o','name,guid,createtxg,creation,userrefs,clones,used,written','-r','--',$dataset]);
+    $text=$read(['list','-H','-p','-t','snapshot','-o','name,guid,createtxg,creation,userrefs,clones,used,written','-d','1','--',$dataset]);
     $rows=[];
     foreach(explode("\n",trim($text)) as $line) {
         if($line==='')continue;
@@ -53,7 +49,8 @@ function zfsas_auto_inventory(string $dataset,?callable $read=null): array
         if(count($fields)!==8) {throw new InvalidArgumentException('Incomplete Auto mutation inventory.');}
         [$name,$guid,$txg,$created,$holds,$clones,$used,$written]=$fields;
         $source=explode('@',$name)[0];
-        if(!str_contains($name,'@') || ($source!==$dataset && !str_starts_with($source,$dataset.'/'))
+        if (str_starts_with($source,$dataset.'/')) continue;
+        if($source!==$dataset || !preg_match('/^[A-Za-z0-9_.:+-]+$/D',explode('@',$name,2)[1] ?? '') || !ctype_digit($used) || $clones===''
             || !preg_match('/^[0-9]{1,20}$/D',$guid) || !ctype_digit($txg) || !ctype_digit($created)
             || !ctype_digit($holds) || isset($rows[$name]) || count($rows)>=50000) {
             throw new InvalidArgumentException('Invalid Auto mutation inventory identity.');
@@ -99,6 +96,15 @@ function zfsas_auto_mutation_check(array $p,?callable $read=null,?callable $pool
 {
     $read ??= [ZfsasReplicationInspection::class,'command'];
     $proposal=$p['autoMutation']['proposal'];$snapshot=$proposal['snapshot'];$dataset=explode('@',$snapshot)[0];
+    if ($dataset!==$proposal['policyDataset']) throw new InvalidArgumentException('Mutation outside selected dataset.');
+    $config ??= zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
+    $targets = zfsas_auto_targets($config['auto']['DATASETS']);
+    if (!isset($targets[$dataset])) throw new InvalidArgumentException('Dataset is no longer selected for Auto Snapshot.');
+    if (($proposal['reason'] ?? '') === 'space_pressure'
+        && !zfsas_pressure_targets_allow($targets, $dataset, $proposal['pressure'] ?? [])) {
+        throw new InvalidArgumentException('Pressure cleanup does not match the configured free-space targets.');
+    }
+    zfsas_check_auto_receiver($dataset,$config['send']);
     if(trim($read(['get','-H','-p','-o','value','guid','--',$dataset]))!==$proposal['datasetGuid']) {
         throw new InvalidArgumentException('Auto dataset identity changed before mutation.');
     }
@@ -114,7 +120,6 @@ function zfsas_auto_mutation_check(array $p,?callable $read=null,?callable $pool
     if(!$row || $row['guid']!==$proposal['guid'] || $row['txg']!==$proposal['txg'] || $row['holds']!=='0' || $row['clones']!=='-') {
         throw new InvalidArgumentException('Auto snapshot identity or protection changed.');
     }
-    $config ??= zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
     $name=explode('@',$snapshot)[1];
     $prefixes=array_merge([$config['send']['SEND_SNAPSHOT_PREFIX']],explode("\n",$config['prefixHistory'] ?? ''));
     foreach($prefixes as $prefix)if($prefix!=='' && str_starts_with($name,$prefix))throw new InvalidArgumentException('Auto cleanup cannot delete a replication checkpoint.');

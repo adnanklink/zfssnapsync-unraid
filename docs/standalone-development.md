@@ -1,6 +1,8 @@
 # Standalone development status
 
-Current status: **2026.09.26.02**, audited **2026-09-26**. See the [claim-by-claim documentation audit](status-audit.md) for code and fixture evidence.
+The published `main` package **2026.12.14.01** is experimental. It includes
+the [audit remediation](../AUDIT_REMEDIATION.md). See the [operator warning](../README.md)
+before using the install URL.
 
 ## Implemented and published
 
@@ -10,18 +12,23 @@ Native local replication supports manual sends, automatic schedules and Run all 
 
 Deletion batches use coordinator-owned item execution. Non-delete batches use bounded workers with coordinator item authorization/results. Installation checks ownership before package replacement, blocks busy updates, and verifies explicit activation. The production workspace includes task navigation, guided setup, direct scoped job saves and reviewed snapshot actions.
 
-## Unreleased candidate and remaining acceptance
+Native SSH execution and recovery, shared cleanup, individual Auto operations,
+conservative partial continuation and dataset retirement also shipped in
+experimental builds. See the [changelog](../CHANGELOG.md) for version history.
 
-The production-readiness branch implements native SSH execution/recovery, independent
-cleanup owners, individual Auto mutations and conservative partial continuation.
-It also adds crash recovery and recorded Auto operation stages. These changes are
-not in the published version above. Fixture checks pass; they are not production
-host acceptance.
+## Audit fixes and remaining acceptance
+
+This release changes destructive migration and cleanup decisions, binds
+reviews to settings and identities, isolates broken jobs, limits status and
+journal costs and restricts privileged storage. Review the migration checkpoint,
+legacy queue handling and effective root permissions during an idle upgrade.
+Use the [isolated test runner](../tests/README.md) for local verification.
 
 Remaining gates are dedicated Unraid 6.12.0 and stable 7.x installation/reboot,
 a separate Linux OpenZFS receiver, real-pool fault/scale testing, cross-host WebGUI
 access and a 48-hour soak. Final publication must promote the exact accepted package
-bytes. See the [per-task readiness record](production-readiness.md).
+bytes for production. See the [host checklist](host-acceptance.md) and
+[per-task readiness record](production-readiness.md).
 
 Runtime histories and reviews remain in RAM. After reboot, manual work requires explicit recovery/review; exactly-once execution and reconstructed manual authority are not promised. Persistent pauses and migration recovery checkpoints remain separate.
 

@@ -6,7 +6,7 @@ function check($ok,$message){if(!$ok)throw new RuntimeException($message);}
 function rpc($request){$response=zfsas_coordinator_request($request);check($response['ok'],json_encode($response));return $response['result'];}
 function until($fn){$end=microtime(true)+45;do{if($result=$fn())return $result;usleep(30000);}while(microtime(true)<$end);throw new RuntimeException('Scheduled fixture timeout: '.@file_get_contents('/tmp/snapsync-schedule-daemon.log'));}
 // Isolated RAM mount: production daemon/workers must tolerate read-only flash.
-exec('/bin/mount -t tmpfs -o size=8m tmpfs /boot',$mountOutput,$mountCode);check($mountCode===0,'Cannot create isolated flash fixture');
+exec('/bin/mount -t tmpfs -o size=8m,mode=0755 tmpfs /boot',$mountOutput,$mountCode);check($mountCode===0,'Cannot create isolated flash fixture');
 $config='/boot/config/plugins/zfs.snapsync';@mkdir($config,0770,true);
 file_put_contents($config.'/zfs_snapsync.conf',"DATASETS=\"\"\nPREFIX=\"snapsync-auto-\"\n");
 $id='abcdef123456';

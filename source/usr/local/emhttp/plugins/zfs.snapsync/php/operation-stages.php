@@ -94,7 +94,7 @@ function zfsas_auto_operation_stages(array $tasks,string $runState,string $selec
         else continue;
         $state=match($task['state']){'complete'=>'completed','retry_wait'=>'retry_scheduled','launching','running','stopping'=>'running','queued','waiting'=>in_array($runState,['failed','canceled','complete'],true)?'not_reached':'waiting',default=>$task['state']};
         if($state==='completed'&&($task['result']['itemState'] ?? '')==='skipped')$state='not_required';
-        $groups[$stage][]=['dataset'=>$task['dataset'] ?? 'Configured datasets','state'=>$state,'attempts'=>(int)($task['attemptCount'] ?? 0),'message'=>zfsas_diagnostic_text($task['result']['message'] ?? '')];
+        $groups[$stage][]=['dataset'=>($task['dataset'] ?? '') ?: 'Configured datasets','state'=>$state,'attempts'=>(int)($task['attemptCount'] ?? 0),'message'=>zfsas_diagnostic_text($task['result']['message'] ?? '')];
     }
     $stages=[];$page=[];$offset=max(0,$offset);
     foreach($groups as $key=>$rows){

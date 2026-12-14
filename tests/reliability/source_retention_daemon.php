@@ -7,7 +7,7 @@ function check($ok,$why){if(!$ok)throw new RuntimeException($why);}
 function rpc($request){$reply=zfsas_coordinator_request($request);check($reply['ok'],json_encode($reply));return $reply['result'];}
 function until($fn){$end=microtime(true)+90;do{if($value=$fn())return $value;usleep(30000);}while(microtime(true)<$end);throw new RuntimeException('Daemon timeout: '.@file_get_contents('/tmp/source-daemon.log'));}
 source_fixture_zfs(105);
-exec('/bin/mount -t tmpfs -o size=8m tmpfs /boot',$output,$code);check($code===0,'Cannot isolate boot');
+exec('/bin/mount -t tmpfs -o size=8m,mode=0755 tmpfs /boot',$output,$code);check($code===0,'Cannot isolate boot');
 $dir='/boot/config/plugins/zfs.snapsync';mkdir($dir,0770,true);
 $job=['id'=>'abcdef123456','source'=>'tank/data','destination'=>'backup/data','children'=>'0','transport'=>'local','frequency'=>'1d','threshold'=>'0G'];
 $policy=['keep'=>3,'binding'=>zfsas_source_binding($job),'datasets'=>['tank/data'=>'10']];

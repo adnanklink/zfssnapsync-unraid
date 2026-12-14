@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . "/space-target.php";
 require_once __DIR__ . "/config-service.php";
 require_once __DIR__ . "/send-cleanup-policy.php";
 require_once __DIR__ . "/source-retention-policy.php";
@@ -29,16 +30,6 @@ function zfsas_send_dataset_pool_name($dataset)
 
     $parts = explode('/', $dataset, 2);
     return $parts[0];
-}
-
-function zfsas_send_normalize_threshold($value)
-{
-    $value = strtoupper(str_replace(' ', '', trim((string) $value)));
-    if (preg_match('/^([0-9]+)([KMGT])B?$/', $value, $match) !== 1) {
-        return null;
-    }
-
-    return $match[1] . $match[2];
 }
 
 function zfsas_send_frequency_options()
@@ -219,40 +210,6 @@ function zfsas_snapshot_prefix_conflict_message($autoPrefix, $sendPrefix)
     return "Auto-snapshot prefix '{$autoPrefix}' overlaps ZFS send checkpoint prefix '{$sendPrefix}'. Change one of these prefixes so auto-snapshot cleanup cannot match send checkpoints.";
 }
 
-function zfsas_read_auto_snapshot_prefix($configDir, $defaultPrefix = 'snapsync-auto-')
-{
-    $path = rtrim((string) $configDir, '/') . '/zfs_snapsync.conf';
-    if (!is_file($path)) {
-        return $defaultPrefix;
-    }
-
-    $lines = @file($path, FILE_IGNORE_NEW_LINES);
-    if (!is_array($lines)) {
-        return $defaultPrefix;
-    }
-
-    foreach ($lines as $line) {
-        if (!preg_match('/^\s*PREFIX\s*=\s*(.*)\s*$/', $line, $match)) {
-            continue;
-        }
-
-        $raw = trim((string) $match[1]);
-        if ($raw === '') {
-            return '';
-        }
-        if ($raw[0] === '"' && substr($raw, -1) === '"' && strlen($raw) >= 2) {
-            $raw = substr($raw, 1, -1);
-            return str_replace(['\\"', '\\\\'], ['"', '\\'], $raw);
-        }
-        if ($raw[0] === "'" && substr($raw, -1) === "'" && strlen($raw) >= 2) {
-            return substr($raw, 1, -1);
-        }
-        return $raw;
-    }
-
-    return $defaultPrefix;
-}
-
 function zfsas_send_job_id($source, $destination)
 {
     return substr(sha1(strtolower(zfsas_send_normalize_dataset_path($source) . "|" . zfsas_send_normalize_dataset_path($destination))), 0, 12);
@@ -296,18 +253,6 @@ function zfsas_send_normalize_transport($value)
     return in_array($value, ['local', 'ssh', 'spiped'], true) ? $value : null;
 }
 
-function zfsas_send_normalize_parallel_limit($value)
-{
-    $value = (int) $value;
-    if ($value < 1) {
-        $value = 1;
-    }
-    if ($value > 8) {
-        $value = 8;
-    }
-    return (string) $value;
-}
-
 function zfsas_send_normalize_rate_limit($value)
 {
     $value = zfsas_send_trim($value);
@@ -318,30 +263,6 @@ function zfsas_send_normalize_rate_limit($value)
         return null;
     }
     return $value;
-}
-
-function zfsas_send_normalize_prep_extra_workers($value)
-{
-    $value = (int) $value;
-    if ($value < 0) {
-        $value = 0;
-    }
-    if ($value > 64) {
-        $value = 64;
-    }
-    return (string) $value;
-}
-
-function zfsas_send_normalize_retention_days($value, $default)
-{
-    $value = (int) $value;
-    if ($value < 1) {
-        $value = (int) $default;
-    }
-    if ($value > 36500) {
-        $value = 36500;
-    }
-    return (string) $value;
 }
 
 function zfsas_send_defaults()
@@ -380,33 +301,6 @@ function zfsas_send_is_ajax_request()
     return is_string($requestedWith) && strcasecmp($requestedWith, 'XMLHttpRequest') === 0;
 }
 
-function zfsas_send_current_page_url($fallback)
-{
-    $requestUri = (string) ($_SERVER['REQUEST_URI'] ?? '');
-    if ($requestUri === '') {
-        return $fallback;
-    }
-
-    $parts = parse_url($requestUri);
-    if (!is_array($parts)) {
-        return $fallback;
-    }
-
-    $path = (string) ($parts['path'] ?? '');
-    if ($path === '') {
-        return $fallback;
-    }
-
-    $query = [];
-    if (isset($parts['query'])) {
-        parse_str((string) $parts['query'], $query);
-    }
-    unset($query['saved']);
-
-    $queryString = http_build_query($query);
-    return ($queryString === '') ? $path : ($path . '?' . $queryString);
-}
-
 function zfsas_send_render_jobs_string($jobs)
 {
     $parts = [];
@@ -425,20 +319,9 @@ function zfsas_send_render_jobs_string($jobs)
     return implode(';', $parts);
 }
 
-function zfsas_send_parse_config_file($path, $defaults)
+function zfsas_send_parse_config(string $content, array $config): array
 {
-    $config = $defaults;
-
-    if (!is_file($path)) {
-        return $config;
-    }
-
-    $lines = @file($path, FILE_IGNORE_NEW_LINES);
-    if (!is_array($lines)) {
-        return $config;
-    }
-
-    foreach ($lines as $line) {
+    foreach (explode("\n",$content) as $line) {
         if (!preg_match('/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/', $line, $match)) {
             continue;
         }
@@ -510,10 +393,14 @@ function zfsas_send_parse_jobs($jobsRaw, &$errors = [], &$warnings = [])
         $source = zfsas_send_normalize_dataset_path($sourceRaw);
         $destination = zfsas_send_normalize_dataset_path($destinationRaw);
         $frequency = zfsas_send_normalize_frequency($frequencyRaw, true);
-        $threshold = zfsas_send_normalize_threshold($thresholdRaw);
+        $threshold = zfsas_space_target($thresholdRaw)['value'] ?? null;
         $children = zfsas_send_normalize_children_flag($childrenRaw);
         $transport = zfsas_send_normalize_transport($transportRaw);
 
+        if (!in_array(strtolower(trim($childrenRaw)),['0','1','false','true','no','yes','off','on'],true)) {
+            $warnings[]="Ignoring job $jobId with an invalid recursive selection.";
+            continue;
+        }
         if ($jobId === '' || preg_match('/^[a-f0-9]{12}$/', $jobId) !== 1) {
             $warnings[] = "Ignoring invalid ZFS send job id '{$jobIdRaw}'.";
             continue;
@@ -524,12 +411,12 @@ function zfsas_send_parse_jobs($jobsRaw, &$errors = [], &$warnings = [])
             continue;
         }
 
-        if ($source === $destination) {
+        if ($transport!=='ssh' && $source === $destination) {
             $warnings[] = "Ignoring ZFS send job '{$source}' because source and destination match.";
             continue;
         }
 
-        if (zfsas_send_dataset_pool_name($source) === zfsas_send_dataset_pool_name($destination)
+        if ($transport!=='ssh' && zfsas_send_dataset_pool_name($source) === zfsas_send_dataset_pool_name($destination)
             && zfsas_send_paths_overlap($source, $destination)
         ) {
             $warnings[] = "Ignoring ZFS send job '{$source}' -> '{$destination}' because the datasets overlap on the same pool.";
@@ -607,7 +494,7 @@ function zfsas_send_collect_submitted_jobs($post, &$errors)
         $source = zfsas_send_normalize_dataset_path($sourceRaw);
         $destination = zfsas_send_normalize_dataset_path($destinations[$index] ?? '');
         $frequency = zfsas_send_normalize_frequency($frequencies[$index] ?? '');
-        $threshold = zfsas_send_normalize_threshold($thresholds[$index] ?? '');
+        $threshold = zfsas_space_target($thresholds[$index] ?? '')['value'] ?? null;
         $children = zfsas_send_normalize_children_flag($childrenFlags[$index] ?? '0');
         $transport = zfsas_send_normalize_transport($transports[$index] ?? 'local');
         $jobId = zfsas_send_trim($jobIds[$index] ?? '');
@@ -626,12 +513,12 @@ function zfsas_send_collect_submitted_jobs($post, &$errors)
             continue;
         }
 
-        if ($source === $destination) {
+        if ($transport!=='ssh' && $source === $destination) {
             $errors[] = "Source and destination must be different for '{$source}'.";
             continue;
         }
 
-        if (zfsas_send_dataset_pool_name($source) === zfsas_send_dataset_pool_name($destination)
+        if ($transport!=='ssh' && zfsas_send_dataset_pool_name($source) === zfsas_send_dataset_pool_name($destination)
             && zfsas_send_paths_overlap($source, $destination)
         ) {
             $errors[] = "Source '{$source}' and destination '{$destination}' overlap on the same pool.";
@@ -689,7 +576,7 @@ function zfsas_send_collect_submitted_jobs($post, &$errors)
 
     if ($newSource !== '' || $newDestination !== '') {
         $newFrequency = zfsas_send_normalize_frequency($newFrequencyRaw);
-        $newThreshold = zfsas_send_normalize_threshold($newThresholdRaw);
+        $newThreshold = zfsas_space_target($newThresholdRaw)['value'] ?? null;
         $newChildren = zfsas_send_normalize_children_flag($newChildrenRaw);
         $newTransport = zfsas_send_normalize_transport($newTransportRaw);
 
@@ -697,9 +584,9 @@ function zfsas_send_collect_submitted_jobs($post, &$errors)
             $errors[] = 'New ZFS send source dataset is invalid.';
         } elseif (!zfsas_send_is_valid_dataset_name($newDestination)) {
             $errors[] = 'New ZFS send destination dataset is invalid.';
-        } elseif ($newSource === $newDestination) {
+        } elseif ($newTransport!=='ssh' && $newSource === $newDestination) {
             $errors[] = 'New ZFS send source and destination must be different.';
-        } elseif (zfsas_send_dataset_pool_name($newSource) === zfsas_send_dataset_pool_name($newDestination)
+        } elseif ($newTransport!=='ssh' && zfsas_send_dataset_pool_name($newSource) === zfsas_send_dataset_pool_name($newDestination)
             && zfsas_send_paths_overlap($newSource, $newDestination)
         ) {
             $errors[] = 'New ZFS send source and destination overlap on the same pool.';
@@ -745,6 +632,8 @@ function zfsas_send_collect_submitted_jobs($post, &$errors)
 
 function zfsas_send_render_config($config)
 {
+    $limits=zfsas_send_worker_limits($config);
+    $days=zfsas_retention_days($config,true,true);
     $lines = [];
     $lines[] = '# -----------------------------------------------------------------------------';
     $lines[] = '# ZFS send replication config for ZFS SnapSync';
@@ -755,19 +644,19 @@ function zfsas_send_render_config($config)
     $lines[] = 'SEND_SNAPSHOT_PREFIX=' . zfsas_send_quote_config_string($config['SEND_SNAPSHOT_PREFIX']);
     $lines[] = '';
     $lines[] = '# Maximum number of queued ZFS send jobs allowed to transfer in parallel.';
-    $lines[] = 'SEND_MAX_PARALLEL=' . zfsas_send_normalize_parallel_limit($config['SEND_MAX_PARALLEL']);
+    $lines[] = 'SEND_MAX_PARALLEL=' . $limits['send'];
     $lines[] = '';
     $lines[] = '# Maximum outbound ZFS stream rate through mbuffer; 0 disables throttling.';
     $lines[] = 'SEND_RATE_LIMIT=' . zfsas_send_quote_config_string(zfsas_send_normalize_rate_limit($config['SEND_RATE_LIMIT'] ?? '0') ?? '0');
     $lines[] = '';
     $lines[] = '# Extra queue worker processes allowed to prepare snapshots, estimate space, and wait before transfer slots open.';
-    $lines[] = 'SEND_PREP_EXTRA_WORKERS=' . zfsas_send_normalize_prep_extra_workers($config['SEND_PREP_EXTRA_WORKERS'] ?? '16');
+    $lines[] = 'SEND_PREP_EXTRA_WORKERS=' . $limits['prepare'];
     $lines[] = '';
     $lines[] = '# Scheduled-send retention windows for snapshots stored on the destination tree.';
     $lines[] = '# The newest successful send checkpoint is always protected even if it falls outside these windows.';
-    $lines[] = 'SEND_KEEP_ALL_FOR_DAYS=' . zfsas_send_normalize_retention_days($config['SEND_KEEP_ALL_FOR_DAYS'], 14);
-    $lines[] = 'SEND_KEEP_DAILY_UNTIL_DAYS=' . zfsas_send_normalize_retention_days($config['SEND_KEEP_DAILY_UNTIL_DAYS'], 30);
-    $lines[] = 'SEND_KEEP_WEEKLY_UNTIL_DAYS=' . zfsas_send_normalize_retention_days($config['SEND_KEEP_WEEKLY_UNTIL_DAYS'], 183);
+    $lines[] = 'SEND_KEEP_ALL_FOR_DAYS=' . $days['keepAll'];
+    $lines[] = 'SEND_KEEP_DAILY_UNTIL_DAYS=' . $days['keepDaily'];
+    $lines[] = 'SEND_KEEP_WEEKLY_UNTIL_DAYS=' . $days['keepWeekly'];
     $lines[] = '';
     $lines[] = 'SEND_SOURCE_RETENTION=' . zfsas_send_quote_config_string($config['SEND_SOURCE_RETENTION'] ?? '{"version":1,"jobs":{}}');
     $lines[] = 'SEND_CLEANUP_POLICIES=' . zfsas_send_quote_config_string($config['SEND_CLEANUP_POLICIES'] ?? '{"version":1,"jobs":{}}');
@@ -778,10 +667,9 @@ function zfsas_send_render_config($config)
     $lines[] = 'SEND_SSH_USER=' . zfsas_send_quote_config_string(zfsas_send_normalize_ssh_user($config['SEND_SSH_USER'] ?? 'root') ?? 'root');
     $lines[] = 'SEND_SSH_KEY_PATH=' . zfsas_send_quote_config_string(zfsas_send_normalize_ssh_key_path($config['SEND_SSH_KEY_PATH'] ?? '') ?? '');
     $lines[] = '';
-    $lines[] = '# spiped receiver/listener settings. Store only the local symmetric-key file path; never paste raw key material here.';
+    $lines[] = '# Legacy spiped settings. Transfers are disabled. Store only the path to the symmetric key.';
     $lines[] = 'SEND_SPIPED_LISTEN_HOST=' . zfsas_send_quote_config_string(zfsas_send_normalize_spiped_listen_host($config['SEND_SPIPED_LISTEN_HOST'] ?? '0.0.0.0') ?? '0.0.0.0');
     $lines[] = 'SEND_SPIPED_PORT=' . zfsas_send_quote_config_string(zfsas_send_normalize_spiped_port($config['SEND_SPIPED_PORT'] ?? '8023') ?? '8023');
-    $lines[] = '# spiped sender target endpoint for spipe -t host:port.';
     $lines[] = 'SEND_SPIPED_REMOTE_HOST=' . zfsas_send_quote_config_string(zfsas_send_normalize_spiped_remote_host($config['SEND_SPIPED_REMOTE_HOST'] ?? '') ?? '');
     $lines[] = 'SEND_SPIPED_REMOTE_PORT=' . zfsas_send_quote_config_string(zfsas_send_normalize_spiped_remote_port($config['SEND_SPIPED_REMOTE_PORT'] ?? '8023') ?? '8023');
     $lines[] = 'SEND_SPIPED_KEY_PATH=' . zfsas_send_quote_config_string(zfsas_send_normalize_spiped_key_path($config['SEND_SPIPED_KEY_PATH'] ?? '') ?? '');
@@ -789,7 +677,7 @@ function zfsas_send_render_config($config)
     $lines[] = '# Semicolon-separated jobs encoded as:';
     $lines[] = '#   jobid|source|destination|frequency|threshold|children|transport';
     $lines[] = '# frequency values: 6h, 12h, 1d, 7d';
-    $lines[] = '# transport values: local, ssh, spiped (network transports require receiver settings before use).';
+    $lines[] = '# transport values: local, ssh. Legacy spiped records are disabled.';
     $lines[] = 'SEND_JOBS=' . zfsas_send_quote_config_string($config['SEND_JOBS']);
     $lines[] = '';
 
@@ -806,7 +694,7 @@ function zfsas_send_write_config_atomically($configFile, $content)
     }
 
     $written = @file_put_contents($tmpFile, $content, LOCK_EX);
-    if ($written === false) {
+    if ($written !== strlen($content)) {
         @unlink($tmpFile);
         return false;
     }
@@ -817,7 +705,7 @@ function zfsas_send_write_config_atomically($configFile, $content)
         @unlink($tmpFile); return false;
     }
     fclose($handle);
-    @chmod($tmpFile, 0660);
+    @chmod($tmpFile, 0600);
     if (!@rename($tmpFile, $configFile)) {
         @unlink($tmpFile);
         return false;
@@ -845,7 +733,9 @@ function zfsas_send_scoped_post(array $post, array $config): array
             if (array_key_exists($field, $post)) { $merged[$field] = $post[$field]; }
         }
     }
-    $jobs = zfsas_send_parse_jobs($config['SEND_JOBS']);
+    $jobs = zfsas_send_parse_jobs($config['SEND_JOBS'],$errors,$warnings);
+    $invalid=array_filter($warnings,static fn($w)=>str_starts_with($w,'Ignoring'));
+    if ($invalid || $errors) throw new InvalidArgumentException('Repair the saved replication jobs before editing settings. '.implode(' ',array_merge($errors,$invalid)));
     $id = (string) ($post['job_id'][0] ?? '');
     $found = false; $targetIndex = count($jobs);
     foreach ($jobs as $savedIndex => $job) {
@@ -882,14 +772,19 @@ function zfsas_send_scoped_post(array $post, array $config): array
     return $merged;
 }
 
-function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScript, $config, $defaultReturnUrl, $autoSnapshotPrefix = '')
+function zfsas_send_handle_save_request($post, $configDir, $syncScript, $defaultReturnUrl)
 {
     $errors = [];
     $notices = [];
     $saved = false;
     $returnTarget = zfsas_normalize_return_url($post['return_to'] ?? '', $defaultReturnUrl);
 
-    $pair = zfsas_config_read_pair($configDir);
+    try {
+        $pair = zfsas_config_read_pair($configDir);
+    } catch (RuntimeException|JsonException $error) {
+        return ['config'=>zfsas_send_defaults(), 'formJobs'=>[], 'errors'=>['Cannot verify settings. Check configuration storage.'],
+            'notices'=>[], 'saved'=>false, 'schedulerApplied'=>false, 'revision'=>null, 'returnTarget'=>$returnTarget];
+    }
     $config = $pair['send'];
     try {
         if (($post['scope'] ?? 'full') !== 'full' && (!is_string($post['config_revision'] ?? null) || !hash_equals($pair['revision'], $post['config_revision']))) {
@@ -899,16 +794,27 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
     } catch (InvalidArgumentException $error) {
         return ['config'=>$config, 'formJobs'=>[], 'errors'=>[$error->getMessage()], 'notices'=>[], 'saved'=>false, 'schedulerApplied'=>false, 'revision'=>$pair['revision'], 'returnTarget'=>$returnTarget];
     }
-    $autoSnapshotPrefix = zfsas_read_auto_snapshot_prefix($configDir);
-    $saveResult = ['saved' => false, 'schedulerApplied' => false, 'revision' => zfsas_config_revision($configDir)];
+    $autoSnapshotPrefix = $pair['auto']['PREFIX'];
+    $saveResult = ['saved' => false, 'schedulerApplied' => false, 'revision' => $pair['revision']];
     $submitted = $config;
     $submitted['SEND_SNAPSHOT_PREFIX'] = zfsas_send_trim($post['send_snapshot_prefix'] ?? $submitted['SEND_SNAPSHOT_PREFIX']);
-    $submitted['SEND_MAX_PARALLEL'] = zfsas_send_normalize_parallel_limit($post['send_max_parallel'] ?? $submitted['SEND_MAX_PARALLEL']);
     $submitted['SEND_RATE_LIMIT'] = zfsas_send_normalize_rate_limit($post['send_rate_limit'] ?? ($submitted['SEND_RATE_LIMIT'] ?? '0'));
-    $submitted['SEND_PREP_EXTRA_WORKERS'] = zfsas_send_normalize_prep_extra_workers($post['send_prep_extra_workers'] ?? ($submitted['SEND_PREP_EXTRA_WORKERS'] ?? '16'));
-    $submitted['SEND_KEEP_ALL_FOR_DAYS'] = zfsas_send_normalize_retention_days($post['send_keep_all_for_days'] ?? $submitted['SEND_KEEP_ALL_FOR_DAYS'], 14);
-    $submitted['SEND_KEEP_DAILY_UNTIL_DAYS'] = zfsas_send_normalize_retention_days($post['send_keep_daily_until_days'] ?? $submitted['SEND_KEEP_DAILY_UNTIL_DAYS'], 30);
-    $submitted['SEND_KEEP_WEEKLY_UNTIL_DAYS'] = zfsas_send_normalize_retention_days($post['send_keep_weekly_until_days'] ?? $submitted['SEND_KEEP_WEEKLY_UNTIL_DAYS'], 183);
+    $editingDays=false;
+    foreach (['SEND_MAX_PARALLEL','SEND_PREP_EXTRA_WORKERS','SEND_KEEP_ALL_FOR_DAYS','SEND_KEEP_DAILY_UNTIL_DAYS','SEND_KEEP_WEEKLY_UNTIL_DAYS'] as $key) {
+        $field=strtolower($key);
+        if (!array_key_exists($field,$post)) continue;
+        if (str_starts_with($key,'SEND_KEEP_')) $editingDays=true;
+        $submitted[$key]=is_string($post[$field]) || is_int($post[$field]) ? trim((string)$post[$field]) : '';
+    }
+    try {
+        $limits=zfsas_send_worker_limits($submitted);
+        $days=zfsas_retention_days($submitted,true,!$editingDays);
+        $submitted['SEND_MAX_PARALLEL']=(string)$limits['send'];
+        $submitted['SEND_PREP_EXTRA_WORKERS']=(string)$limits['prepare'];
+        $submitted['SEND_KEEP_ALL_FOR_DAYS']=(string)$days['keepAll'];
+        $submitted['SEND_KEEP_DAILY_UNTIL_DAYS']=(string)$days['keepDaily'];
+        $submitted['SEND_KEEP_WEEKLY_UNTIL_DAYS']=(string)$days['keepWeekly'];
+    } catch (InvalidArgumentException $error) { $errors[]=$error->getMessage(); }
     $submitted['SEND_SSH_HOST'] = zfsas_send_normalize_ssh_host($post['send_ssh_host'] ?? ($submitted['SEND_SSH_HOST'] ?? ''));
     $submitted['SEND_SSH_PORT'] = zfsas_send_normalize_ssh_port($post['send_ssh_port'] ?? ($submitted['SEND_SSH_PORT'] ?? '22'));
     $submitted['SEND_SSH_USER'] = zfsas_send_normalize_ssh_user($post['send_ssh_user'] ?? ($submitted['SEND_SSH_USER'] ?? 'root'));
@@ -934,12 +840,6 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
 
     if (zfsas_snapshot_prefixes_conflict($autoSnapshotPrefix, $submitted['SEND_SNAPSHOT_PREFIX'])) {
         $errors[] = zfsas_snapshot_prefix_conflict_message($autoSnapshotPrefix, $submitted['SEND_SNAPSHOT_PREFIX']);
-    }
-
-    if ((int) $submitted['SEND_KEEP_ALL_FOR_DAYS'] >= (int) $submitted['SEND_KEEP_DAILY_UNTIL_DAYS']
-        || (int) $submitted['SEND_KEEP_DAILY_UNTIL_DAYS'] >= (int) $submitted['SEND_KEEP_WEEKLY_UNTIL_DAYS']
-    ) {
-        $errors[] = 'Send retention order is invalid. Keep all days must be less than keep daily until, and keep daily until must be less than keep weekly until.';
     }
 
     if ($submitted['SEND_SSH_HOST'] === null) {
@@ -981,12 +881,16 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
 
     $usesSshTransport = false;
     $usesSpipedTransport = false;
+    $legacyTransports=array_column(zfsas_send_parse_jobs($config['SEND_JOBS'] ?? ''),null,'id');
     foreach ($submittedJobs as $submittedJob) {
         $transport = strtolower((string) ($submittedJob['transport'] ?? 'local'));
         if ($transport === 'ssh') {
             $usesSshTransport = true;
         } elseif ($transport === 'spiped') {
-            $usesSpipedTransport = true;
+            if (($legacyTransports[$submittedJob['id']] ?? null) != $submittedJob) {
+                $errors[] = 'spiped is unsupported. Choose local or SSH. Existing spiped jobs can only be removed or converted.';
+                $usesSpipedTransport = true;
+            }
         }
     }
 
@@ -1013,7 +917,7 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
                 }
                 $choices[$id] = $post['job_cleanup_policy'][$index];
             }
-            $submitted['SEND_CLEANUP_POLICIES'] = zfsas_send_cleanup_save($config, $submittedJobs, $choices);
+            $submitted['__cleanup_choices']=$choices;
             $sourceChoices=[];$sourceTokens=[];
             foreach (($post['job_source'] ?? []) as $index=>$source) {
                 $id=$post['job_id'][$index] ?? '';
@@ -1042,7 +946,7 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
         $config = $submitted;
 
         if (!is_dir($configDir)) {
-            @mkdir($configDir, 0775, true);
+            @mkdir($configDir, 0700, true);
         }
 
         $saveResult = zfsas_config_save('send', $configDir, $config, $post['config_revision'] ?? null, 'zfsas_send_render_config', $syncScript);
@@ -1064,43 +968,24 @@ function zfsas_send_handle_save_request($post, $configDir, $configFile, $syncScr
     ];
 }
 
-function zfsas_send_list_zfs_datasets(&$errorMessage = null)
+function zfsas_auto_dataset_names(array $auto): array
 {
-    $errorMessage = null;
-    $datasets = [];
-    $output = [];
-    $exitCode = 0;
-    @exec('zfs list -H -o name -t filesystem,volume 2>/dev/null', $output, $exitCode);
-
-    if ($exitCode !== 0) {
-        $errorMessage = 'Could not auto-discover datasets from ZFS on this page load.';
-        return [];
+    $names=[];
+    foreach (explode(',',$auto['DATASETS'] ?? '') as $entry) {
+        $dataset=trim(preg_replace('/:[^:]*$/','',trim($entry)));
+        if ($dataset!=='') $names[]=$dataset;
     }
-
-    foreach ($output as $line) {
-        $dataset = zfsas_send_trim($line);
-        if ($dataset === '' || !zfsas_send_is_valid_dataset_name($dataset)) {
-            continue;
-        }
-        $datasets[$dataset] = true;
-    }
-
-    $list = array_keys($datasets);
-    sort($list, SORT_NATURAL | SORT_FLAG_CASE);
-    return $list;
+    return $names;
 }
 
-function zfsas_send_destination_pools_from_jobs($jobs)
+function zfsas_check_local_receivers(array $jobs,array $auto): void
 {
-    $pools = [];
-    foreach ($jobs as $job) {
-        $pool = (string) ($job['destination_pool'] ?? '');
-        if ($pool !== '') {
-            $pools[$pool] = true;
-        }
+    $selected=zfsas_auto_dataset_names($auto);
+    $reserved=zfsas_send_destination_datasets_from_jobs($jobs,$selected);
+    foreach ($selected as $dataset) {
+        if (isset($reserved[$dataset])) throw new InvalidArgumentException(
+            $dataset.' is selected for Automatic snapshots. Remove that selection or choose another local receiver.');
     }
-
-    return $pools;
 }
 
 function zfsas_send_destination_datasets_from_jobs($jobs, $candidateDatasets = [])
@@ -1108,6 +993,7 @@ function zfsas_send_destination_datasets_from_jobs($jobs, $candidateDatasets = [
     $datasets = [];
 
     foreach ($jobs as $job) {
+        if (($job['transport'] ?? 'local')!=='local') continue;
         $destination = zfsas_send_trim($job['destination'] ?? '');
         if ($destination === '') {
             continue;

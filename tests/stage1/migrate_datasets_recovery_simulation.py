@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import shutil
+import json
 import stat
 import subprocess
 import tempfile
@@ -18,12 +18,12 @@ def write_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def main(version: int = 1) -> None:
+def main(case: str) -> None:
     with tempfile.TemporaryDirectory(prefix="zfsas-migrator-recovery-") as tmp:
         root = Path(tmp)
         plugin_root = root / "plugin"
         fakebin = root / "fakebin"
-        temp_source = root / "mnt/user/app.__migration_tmp__.123"
+        temp_source = root / "mnt/user/app.__migration_tmp__.123.456.78"
         destination = root / "mnt/user/app"
         operation_log = root / "operations.log"
         plugin_root.mkdir(parents=True)
@@ -34,162 +34,205 @@ def main(version: int = 1) -> None:
         (temp_source / "kept.txt").write_text("fresh data\n", encoding="utf-8")
         (temp_source / "nested").mkdir()
         (temp_source / "nested" / "file.txt").write_text("nested fresh\n", encoding="utf-8")
-        (destination / "stale.txt").write_text("must be deleted\n", encoding="utf-8")
+        if case.startswith("real-"):
+            (temp_source / "kept.txt").chmod(0o640)
+            (temp_source / "link").symlink_to("nested/file.txt")
+            os.link(temp_source / "kept.txt", temp_source / "hard link\nwith newline")
+            if case == "real-conflict":
+                (destination / "kept.txt").write_text("late write\n")
+        checkpoint = plugin_root / "recovery.env"
+        ids = ["a"*64, "b"*64]
+        empty = case in ("empty", "normal", "drift", "normal-fail")
+        containers = [] if empty else [
+            dict(id=cid, name=name, policy=policy, max=maximum, disabled="1", dependencies=dependency)
+            for cid, name, policy, maximum, dependency in [
+                (ids[0], "app-db", "always", "0", ""), (ids[1], "app-web", "on-failure", "3", "0")]]
+        data = dict(version=3, dataset="tank/user",datasetGuid="11",mount=str(destination.parent),
+                    phase="dataset_created",index="0",source=str(destination),temporary=str(temp_source),
+                    inode=str(temp_source.stat().st_ino),target="tank/user/app",targetGuid="22",started="100",
+                    batch="" if empty else "0\n1",containers=containers)
+        if case=="legacy":
+            checkpoint.write_text('RECOVERY_VERSION="2"\ntouch "' + str(root/"evaluated") + '"\n')
+        else:
+            checkpoint.write_text(json.dumps(data))
+        if case=="conflict":
+            (destination/"late.txt").write_text("new data")
+        if case=="insecure":
+            checkpoint.chmod(0o666)
+        if case=="hardlinked":
+            os.link(checkpoint,root/"other-checkpoint")
 
-        (plugin_root / "recovery.env").write_text(
-            f'''RECOVERY_PHASE="dataset_created"\n'''
-            f'''RECOVERY_FOLDER_INDEX="0"\n'''
-            f'''RECOVERY_SOURCE_PATH="{destination}"\n'''
-            f'''RECOVERY_TEMP_PATH="{temp_source}"\n'''
-            f'''RECOVERY_TARGET_DATASET="tank/user/app"\n'''
-            f'''RECOVERY_BATCH_CONTAINERS="0 1"\n'''
-            f'''DATASET="tank/user"\n'''
-            f'''STARTED_EPOCH="100"\n''',
-            encoding="utf-8",
-        )
-        (plugin_root / "folders.tsv").write_text(
-            f"app\t{destination}\ttank/user/app\t123\tmigrating\t50\tInterrupted\n",
-            encoding="utf-8",
-        )
-        (plugin_root / "containers.tsv").write_text(
-            "cid111\tapp-db\talways\t0\t1\t1\trecovery_pending\t\n"
-            "cid222\tapp-web\ton-failure\t3\t1\t1\trecovery_pending\t\n"
-            "cid333\tunrelated\talways\t0\t1\t1\trunning\t\n",
-            encoding="utf-8",
-        )
-
-        if version == 2:
-            with (plugin_root / "recovery.env").open("a") as checkpoint:
-                checkpoint.write('RECOVERY_VERSION="2"\nRECOVERY_DATASET_GUID="11"\nRECOVERY_TARGET_GUID="22"\n')
-                checkpoint.write('declare -ga CONTAINER_IDS=([0]="cid111" [1]="cid222")\n')
-                checkpoint.write('declare -ga CONTAINER_NAMES=([0]="app-db" [1]="app-web")\n')
-                checkpoint.write('declare -ga CONTAINER_RESTART_NAMES=([0]="always" [1]="on-failure")\n')
-                checkpoint.write('declare -ga CONTAINER_RESTART_MAXS=([0]="0" [1]="3")\n')
-                checkpoint.write('declare -ga CONTAINER_WAS_RUNNING=([0]="1" [1]="1")\n')
-                checkpoint.write('declare -ga CONTAINER_POLICY_DISABLED=([0]="1" [1]="1")\n')
-                checkpoint.write('declare -ga CONTAINER_NETWORK_MODES=([0]="default" [1]="default")\n')
-                checkpoint.write('declare -ga CONTAINER_DEPENDENCY_REFS=([0]="" [1]="")\n')
-                checkpoint.write('declare -ga CONTAINER_DEPENDENCY_INDEXES=([0]="" [1]="")\n')
-            # A reboot loses all display state. Only the safety checkpoint remains.
-            (plugin_root / "folders.tsv").unlink()
-            (plugin_root / "containers.tsv").unlink()
-
-        fake_common = "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$(basename \"$0\") $*\" >> \"$ZFSAS_TEST_OPERATION_LOG\"\n"
-        write_executable(
-            fakebin / "zfs",
-            fake_common
-            + "case \"${1:-}\" in\n"
-            + "  list) if [[ \" $* \" == *\" -o avail \"* ]]; then printf '9999999999\\n'; fi; exit 0 ;;\n"
-            + "  create) mkdir -p \"$ZFSAS_TEST_DESTINATION\"; exit 0 ;;\n"
-            + "  get) if [[ \" $* \" == *\" guid \"* ]]; then if [[ \"${@: -1}\" == tank/user ]]; then echo 11; else echo 22; fi; exit 0; fi; printf '%s\\n' \"$ZFSAS_TEST_DESTINATION\"; exit 0 ;;\n"
-            + "  *) exit 0 ;;\n"
-            + "esac\n",
-        )
-        write_executable(
-            fakebin / "docker",
-            fake_common
-            + "cmd=\"${1:-}\"; shift || true\n"
-            + "case \"$cmd\" in\n"
-            + "  info) exit 0 ;;\n"
-            + "  update) exit 0 ;;\n"
-            + "  stop) cid=\"$1\"; state_var=\"ZFSAS_TEST_STATE_${cid}\"; printf 'false' > \"${!state_var}\"; exit 0 ;;\n"
-            + "  start) cid=\"$1\"; state_var=\"ZFSAS_TEST_STATE_${cid}\"; printf 'true' > \"${!state_var}\"; exit 0 ;;\n"
-            + "  inspect)\n"
-            + "    if [[ \"${1:-}\" == '-f' ]]; then shift; fmt=\"$1\"; shift; cid=\"$1\"; else cid=\"$1\"; fi\n"
-            + "    state_var=\"ZFSAS_TEST_STATE_${cid}\"\n"
-            + "    if [[ \"${fmt:-}\" == '{{.State.Running}}' ]]; then cat \"${!state_var}\" 2>/dev/null || printf 'true'; else printf '\\n'; fi\n"
-            + "    exit 0 ;;\n"
-            + "  ps) exit 0 ;;\n"
-            + "esac\n",
-        )
-        write_executable(
-            fakebin / "rsync",
-            fake_common
-            + "python3 - \"$@\" <<'PY'\n"
-            + "import os, shutil, sys\n"
-            + "src = sys.argv[-2].rstrip('/')\n"
-            + "dst = sys.argv[-1].rstrip('/')\n"
-            + "os.makedirs(dst, exist_ok=True)\n"
-            + "for name in os.listdir(dst):\n"
-            + "    path = os.path.join(dst, name)\n"
-            + "    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)\n"
-            + "for name in os.listdir(src):\n"
-            + "    s = os.path.join(src, name); d = os.path.join(dst, name)\n"
-            + "    shutil.copytree(s, d, symlinks=True) if os.path.isdir(s) and not os.path.islink(s) else shutil.copy2(s, d)\n"
-            + "PY\n",
-        )
-        write_executable(fakebin / "sleep", fake_common + "exit 0\n")
-
-        env = os.environ.copy()
-        env.update(
-            {
-                "PATH": f"{fakebin}:{env['PATH']}",
-                "ZFSAS_MIGRATOR_PLUGIN_ROOT": str(plugin_root),
-                "ZFSAS_MIGRATOR_LOG_FILE": str(root / "worker.log"),
-                "ZFSAS_MIGRATOR_LOG_ARCHIVE_FILE": str(root / "worker.archive.log"),
-                "ZFSAS_MIGRATOR_LOCK_FILE": str(root / "migrator.lock"),
-                "ZFSAS_MIGRATOR_RECOVERY_BOOT_DELAY_SECONDS": "0",
-                "ZFSAS_MIGRATOR_RESTART_RETRY_DELAY": "0",
-                "ZFSAS_TEST_OPERATION_LOG": str(operation_log),
-                "ZFSAS_TEST_DESTINATION": str(destination),
-                "ZFSAS_TEST_STATE_cid111": str(root / "cid111.running"),
-                "ZFSAS_TEST_STATE_cid222": str(root / "cid222.running"),
-                "ZFSAS_TEST_STATE_cid333": str(root / "cid333.running"),
-            }
-        )
-        for cid in ("cid111", "cid222", "cid333"):
-            (root / f"{cid}.running").write_text("true", encoding="utf-8")
-
-        try:
-            result = subprocess.run(
-                [str(WORKER), "--recover-pending"],
-                cwd=str(ROOT),
-                env=env,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=30,
-            )
-        except subprocess.TimeoutExpired as exc:
-            ops = operation_log.read_text(encoding="utf-8") if operation_log.exists() else ""
-            raise AssertionError(
-                f"recovery simulation timed out\n--- operations ---\n{ops}\n--- output ---\n{exc.output or ''}"
-            ) from exc
-        if result.returncode != 0:
-            raise AssertionError(f"recovery simulation failed with {result.returncode}:\n{result.stdout}")
-
-        ops = operation_log.read_text(encoding="utf-8") if operation_log.exists() else ""
-        expected_order = [
-            "sleep 0",
-            "docker stop cid222",
-            "docker stop cid111",
-            "rsync -aHAXx --delete --numeric-ids",
-            "docker start cid111",
-            "docker start cid222",
-            "docker update --restart=always cid111",
-            "docker update --restart=on-failure:3 cid222",
-        ]
-        cursor = 0
-        for marker in expected_order:
-            found = ops.find(marker, cursor)
-            if found == -1:
-                raise AssertionError(f"operation log missing/in wrong order: {marker}\n--- operations ---\n{ops}\n--- output ---\n{result.stdout}")
-            cursor = found + len(marker)
-        if "cid333" in ops:
-            raise AssertionError(f"recovery touched unrelated container cid333:\n{ops}")
-        if (destination / "stale.txt").exists():
-            raise AssertionError("recovery rsync did not delete stale destination files")
-        if not (destination / "kept.txt").exists() or (destination / "kept.txt").read_text(encoding="utf-8") != "fresh data\n":
-            raise AssertionError("recovery did not copy fresh source contents into destination")
-        if (plugin_root / "recovery.env").exists():
-            raise AssertionError("recovery.env should be cleared after successful exact-sync recovery")
-        status = (plugin_root / "status.env").read_text(encoding="utf-8")
-        if 'STATE="complete"' not in status or 'CURRENT_STEP="recovery_complete"' not in status:
-            raise AssertionError(f"status.env did not report recovery completion:\n{status}")
-
-    print("PASS: Dataset Migrator recovery simulation")
+        common = """#!/bin/bash
+set -eu
+echo "$(basename "$0") $*" >> "$OPS"
+"""
+        write_executable(fakebin/"zfs",common+"""
+last="${@: -1}"
+case "$1" in
+  list)
+    if [[ "$*" == *" -o avail "* ]]; then echo 9999999999
+    elif [[ "$*" == *"name,mountpoint"* ]]; then printf 'tank/user\\t%s\\n' "$(dirname "$DEST")"
+    elif [[ "$last" == tank/user/app ]]; then echo tank/user/app
+    else echo tank/user; fi ;;
+  get)
+    case "$*" in
+      *" guid "*) if [[ "$last" == tank/user ]]; then echo 11; elif [[ "$CASE" == replaced && -e "$TMP/awake" ]]; then echo 33; else echo 22; fi ;;
+      *" mounted "*) if [[ "$CASE" == unmounted ]]; then echo no; else echo yes; fi ;;
+      *) if [[ "$last" == tank/user ]]; then dirname "$DEST"; else echo "$DEST"; fi ;;
+    esac ;;
+  create)
+    mkdir "$DEST"
+    if [[ "$CASE" == create-race ]]; then echo unrelated > "$DEST/foreign"; exit 1; fi
+    if [[ "$CASE" == occupied ]]; then echo unrelated > "$DEST/foreign"; fi ;;
+  *) exit 2 ;;
+esac
+""")
+        write_executable(fakebin/"findmnt",common+"""
+if [[ "$*" == *"$DEST "* ]]; then echo tank/user/app; else echo tank/user; fi
+if [[ "$CASE" == mount-error ]]; then exit 1; fi
+""")
+        write_executable(fakebin/"docker",common+"""
+id="${@: -1}"
+case "$1" in
+  info) exit 0 ;;
+  update) if [[ "$CASE" == policy && "$2" == --restart=always ]]; then exit 1; fi ;;
+  stop) echo false > "$TMP/$id" ;;
+  start) if [[ "$CASE" == restart ]]; then exit 1; fi; echo true > "$TMP/$id" ;;
+  inspect)
+    if [[ "$CASE" == inspect ]]; then exit 1; fi
+    if [[ "$3" == *Mounts* ]]; then
+      cat "$TMP/$id.json"
+    elif [[ "$3" == *RestartPolicy* ]]; then
+      if [[ "$CASE" == policy-drift ]]; then echo no:0
+      elif [[ "$id" == a* ]]; then echo always:0
+      else echo on-failure:3; fi
+    else cat "$TMP/$id"; fi ;;
+  ps)
+    if [[ "$CASE" == inventory ]]; then exit 1; fi
+    for details in "$TMP"/*.json; do
+      [[ -f "$details" ]] || continue
+      if [[ "$(cat "${details%.json}")" == true ]]; then basename "$details" .json; fi
+    done ;;
+  *) exit 2 ;;
+esac
+""")
+        write_executable(fakebin/"rsync",common+"""
+if [[ "$CASE" == real-* ]]; then exec /usr/bin/rsync "$@"; fi
+if [[ "$*" == *--itemize-changes* ]]; then
+  if [[ "$CASE" == verify ]]; then exit 23; fi
+  if [[ "$CASE" == difference ]]; then echo 'changed'; fi
+  exit 0
+fi
+if [[ "$CASE" == io-error ]]; then exit 11; fi
+if [[ "$CASE" == fail || "$CASE" == normal-fail ]]; then exit 23; fi
+cp -a -n "${@: -2:1}." "$DEST/"
+if [[ "$CASE" == wrong ]]; then echo 'wrong data' > "$DEST/kept.txt"; fi
+""")
+        write_executable(fakebin/"sleep",common+'touch "$TMP/awake"\n')
+        if case=="hash":
+            write_executable(fakebin/"sha256sum",common+'if [[ "$1" == -z ]]; then exit 1; fi; exec /usr/bin/sha256sum "$@"\n')
+        if case=="sync":
+            write_executable(fakebin/"sync",common+'exit 1\n')
+        if case in ("late-source", "late-target", "checkpoint-error"):
+            write_executable(fakebin/"sync",common+"""
+if grep -q '"phase":"finalizing"' "$TMP/plugin/recovery.env"; then
+  case "$CASE" in
+    late-source) echo late > "$DEST".__migration_tmp__.123.456.78/late ;;
+    late-target) echo late > "$DEST"/late ;;
+    checkpoint-error) exit 1 ;;
+  esac
+fi
+exec /usr/bin/sync "$@"
+""")
+        env = dict(os.environ,PATH=str(fakebin)+":"+os.environ["PATH"],TMP=str(root),CASE=case,
+                   DEST=str(destination),OPS=str(operation_log),ZFSAS_MIGRATOR_PLUGIN_ROOT=str(plugin_root),
+                   ZFSAS_MIGRATOR_LOCK_FILE=str(root/"migrator.lock"),ZFSAS_MIGRATOR_LOG_FILE=str(root/"worker.log"),
+                   ZFSAS_MIGRATOR_LOG_ARCHIVE_FILE=str(root/"archive.log"),ZFSAS_OPS_ROOT=str(root/"ops"),
+                   ZFSAS_MIGRATOR_RECOVERY_BOOT_DELAY_SECONDS="0",ZFSAS_MIGRATOR_RESTART_RETRY_DELAY="0")
+        for cid in ids:
+            (root/cid).write_text("true")
+        args = ["--recover-pending"]
+        if case in ("normal","drift","normal-fail","io-error","create-race","occupied","real-normal","real-containers","mount-drift"):
+            checkpoint.unlink()
+            destination.rmdir()
+            temp_source.rename(destination)
+            if case in ("real-containers", "mount-drift"):
+                for i, info in enumerate(containers):
+                    mount = destination.parent if i == 0 else destination / "nested"
+                    (root/(info["id"]+".json")).write_text(json.dumps([
+                        "/"+info["name"], {"Name":info["policy"], "MaximumRetryCount":int(info["max"])},
+                        "bridge", None, "app-db:service_started:false" if i else "",
+                        [{"Type":"bind", "Source":str(mount)}]]))
+            digest = subprocess.check_output(["php","-r", """
+                require '/usr/local/emhttp/plugins/zfs.snapsync/php/migration-plan.php';
+                $p=zfsas_migrate_preview_dataset('tank/user',$error,false);
+                echo zfsas_migration_plan($p)['digest'];
+            """],env=env,text=True)
+            args = ["--dataset","tank/user","--review",digest]
+            if case=="drift":
+                (destination.parent/"unreviewed").mkdir()
+            if case=="mount-drift":
+                (root/(ids[1]+".json")).unlink()
+        result=subprocess.run([str(WORKER),*args],env=env,timeout=30,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        ops=operation_log.read_text() if operation_log.exists() else ""
+        detail=f"{case} exit {result.returncode}\n{result.stdout}\n{ops}"
+        assert "destroy" not in ops and not (root/"evaluated").exists(),detail
+        status=(plugin_root/"status.env").read_text()
+        if case not in ("success","empty","normal","real-normal","real-recovery","real-containers"):
+            assert result.returncode and 'STATE="failed"' in status,detail
+            if case in ("drift","mount-drift"):
+                assert "zfs create" not in ops and "docker stop" not in ops and (destination/"kept.txt").is_file(),detail
+                assert "reviewed migration plan changed" in result.stdout,detail
+                return
+            assert checkpoint.exists(),detail
+            if case in ("restart","policy","policy-drift"):
+                assert json.loads(checkpoint.read_text())["phase"]=="containers",detail
+                env["CASE"]="retry"
+                subprocess.run([str(WORKER),"--recover-pending"],env=env,check=True,timeout=30,stdout=subprocess.PIPE)
+                assert not checkpoint.exists() and operation_log.read_text().count("rsync -aHAXx")==1,detail
+            else:
+                original=next(destination.parent.glob("app.__migration_tmp__.*"))
+                assert (original/"kept.txt").read_text()=="fresh data\n",detail
+                if case=="create-race":
+                    assert (destination/"foreign").read_text()=="unrelated\n" and "rsync" not in ops,detail
+                if case=="occupied":
+                    assert json.loads(checkpoint.read_text())["targetGuid"]=="",detail
+                    replay=subprocess.run([str(WORKER),"--recover-pending"],env=env,timeout=30,stdout=subprocess.PIPE)
+                    assert replay.returncode and "rsync" not in operation_log.read_text() and (destination/"foreign").read_text()=="unrelated\n",detail
+                if case.startswith("late-"):
+                    assert ((original if case=="late-source" else destination)/"late").read_text()=="late\n",detail
+                if case=="real-conflict":
+                    assert (destination/"kept.txt").read_text()=="late write\n",detail
+                if case=="io-error":
+                    assert ops.count("rsync -aHAXx")==1,detail
+                if case=="conflict":
+                    assert (destination/"late.txt").read_text()=="new data",detail
+                if case in ("legacy","insecure","hardlinked","inventory","replaced","unmounted","inspect","mount-error"):
+                    assert "rsync" not in ops,detail
+            return
+        assert result.returncode==0 and 'STATE="complete"' in status,detail
+        assert not checkpoint.exists() and not list(destination.parent.glob("app.__migration_tmp__.*")),detail
+        assert (destination/"kept.txt").read_text()=="fresh data\n" and (destination/"nested/file.txt").read_text()=="nested fresh\n",detail
+        if case.startswith("real-"):
+            assert (destination/"link").readlink()==Path("nested/file.txt"),detail
+            assert (destination/"kept.txt").samefile(destination/"hard link\nwith newline"),detail
+            assert stat.S_IMODE((destination/"kept.txt").stat().st_mode)==0o640,detail
+        if case in ("success","real-containers"):
+            order=(["sleep 0"] if case=="success" else [])+["docker stop "+ids[1],"docker stop "+ids[0],"rsync -aHAXx --ignore-existing",
+                   "rsync -aHAXcnx","docker start "+ids[0],"docker start "+ids[1],
+                   "docker update --restart=always "+ids[0],"docker update --restart=on-failure:3 "+ids[1]]
+            pos=0
+            for marker in order:
+                assert marker in ops[pos:],detail
+                pos=ops.index(marker,pos)+len(marker)
+        if empty:
+            assert "docker start" not in ops and "docker stop" not in ops,detail
 
 
 if __name__ == "__main__":
-    main()
-    main(2)
+    for scenario in ("normal","normal-fail","drift","success","fail","wrong","verify","difference","hash","sync",
+                     "empty","restart","mount-error","io-error","create-race","policy","inspect","inventory","replaced","unmounted","conflict","legacy","insecure",
+                     "occupied","late-source","late-target","policy-drift","checkpoint-error","hardlinked","real-normal","real-recovery","real-conflict",
+                     "real-containers","mount-drift"):
+        main(scenario)
+    print("PASS: reviewed migration and fail-closed copy, reboot, ownership and service recovery")

@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/assertions.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$root/source/usr/local/emhttp/plugins/zfs.snapsync/scripts/ops-queue-lib.sh"
 fixture="$(mktemp -d)"; trap 'rm -rf "$fixture"' EXIT
@@ -7,10 +8,9 @@ OPS_ROOT="$fixture/ops"; OPS_JOBS_DIR="$OPS_ROOT/jobs"; CONFIG_DIR="$fixture/con
 mkdir -p "$OPS_JOBS_DIR" "$CONFIG_DIR"
 ops_apply_owner() { :; }; log() { :; }; send_config_hash() { printf config; }
 worker="$root/source/usr/local/sbin/zfs_snapsync_send_worker"
-for function in schedule_run_base_sort send_member_sort_key finalize_sort_key load_existing_send_job_id_cache write_send_job_file ensure_send_job_file freeze_current_send_manifest prepare_scheduled_job_snapshot build_resume_members_for_current_job queue_child_send_jobs process_finalize_job; do
+for function in schedule_run_base_sort send_member_sort_key finalize_sort_key load_existing_send_job_id_cache ensure_send_job_file freeze_current_send_manifest prepare_scheduled_job_snapshot build_resume_members_for_current_job queue_child_send_jobs process_finalize_job; do
   eval "$(sed -n "/^${function}() {/,/^}/p" "$worker")"
 done
-SEND_CHILD_JOB_WRITE_KEYS=(); SEND_FINALIZE_JOB_WRITE_KEYS=()
 SEND_JOB_ID_CACHE_LOADED=0; declare -A SEND_JOB_ID_PATH_CACHE=()
 declare -A job=([JOB_ID]=run [JOB_TYPE]=send [JOB_MODE]=scheduled [JOB_ACTION]=prepare [STATE]=running
   [SOURCE_ROOT]=tank/source [DESTINATION_ROOT]=backup/target [SOURCE_SNAPSHOT_NAME]=checkpoint
@@ -40,7 +40,7 @@ ensure_send_job_file() {
   (( publications != 2 )) || return 1
   real_ensure_send_job_file "$@"
 }
-! queue_child_send_jobs
+expect_rejection queue_child_send_jobs
 job_load "$CURRENT_JOB_PATH" job
 send_member_manifest_valid job
 [[ "${job[MEMBER_1_SNAPSHOT_GUID]}" == 21 ]]
@@ -52,7 +52,7 @@ declare -A child=(); job_load "$first" child; child[STATE]=complete; job_write "
 cp "$first" "$fixture/success-evidence"
 job[STATE]=retry_wait; persist_job
 snapshot_delete_conflicts_with_send_jobs tank/source/child@checkpoint
-! snapshot_delete_conflicts_with_send_jobs tank/source/child@unrelated
+expect_rejection snapshot_delete_conflicts_with_send_jobs tank/source/child@unrelated
 # Recovery must use frozen membership even if a new child would sort before
 # existing members, and must not rediscover/rebind snapshot GUIDs.
 list_tree_datasets() { printf 'tank/source\ntank/source/added\ntank/source/child\n'; printf scan >> "$fixture/unexpected-scan"; }
@@ -70,24 +70,24 @@ child[STATE]=complete; job_write "$second" child
 # Replay cannot overwrite completed transfers; corrupt membership fails before
 # another child or finalizer is admitted.
 job[MEMBER_1_SOURCE]=tank/source/added
-failure=''; ! queue_child_send_jobs
+failure=''; expect_rejection queue_child_send_jobs
 [[ "$failure" == *'Cannot freeze transfer identities'* ]]
 job_load "$CURRENT_JOB_PATH" job
 job_load "$second" child; child[SOURCE_SNAPSHOT_GUID]=999; job_write "$second" child
-failure=''; ! queue_child_send_jobs
+failure=''; expect_rejection queue_child_send_jobs
 [[ "$failure" == *'identity does not match'* ]]
 # A terminal success for the wrong identity is not completion evidence.
 job_load "$final" job
-failure=''; ! process_finalize_job
+failure=''; expect_rejection process_finalize_job
 [[ "$failure" == *'identity differs'* ]]
 child[SOURCE_SNAPSHOT_GUID]=21; job_write "$second" child
 result=''; process_finalize_job; [[ "$result" == complete ]]
 child[STATE]=skipped; job_write "$second" child
-failure=''; ! process_finalize_job; [[ "$failure" == *'did not succeed'* ]]
+failure=''; expect_rejection process_finalize_job; [[ "$failure" == *'did not succeed'* ]]
 child[STATE]=running; job_write "$second" child
 result=''; process_finalize_job || [[ $? == 2 ]]; [[ "$result" == waiting ]]
 unset 'job[MEMBER_MANIFEST_HASH]'
-failure=''; ! process_finalize_job; [[ "$failure" == *'Missing expected child manifest'* ]]
+failure=''; expect_rejection process_finalize_job; [[ "$failure" == *'Missing expected child manifest'* ]]
 echo 'PASS: frozen fan-out before child execution, partial publication recovery, fixed recursive membership, no repeated successful transfers, GUID-bound finalization and legacy evidence rejection'
 # Resume-only runs with no missing members retain explicit zero-child authority.
 job=([JOB_ID]=resume-done [JOB_TYPE]=send [JOB_MODE]=scheduled [JOB_ACTION]=prepare [STATE]=running

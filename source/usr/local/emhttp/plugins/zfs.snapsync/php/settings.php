@@ -59,36 +59,6 @@ function isAjaxSaveRequest()
     return is_string($requestedWith) && strcasecmp($requestedWith, 'XMLHttpRequest') === 0;
 }
 
-function currentRequestUriWithQuery($replacements = [])
-{
-    $requestUri = (string) ($_SERVER['REQUEST_URI'] ?? '');
-    if ($requestUri === '') {
-        return '';
-    }
-
-    $parts = parse_url($requestUri);
-    $path = (string) ($parts['path'] ?? '');
-    if ($path === '') {
-        return '';
-    }
-
-    $query = [];
-    if (isset($parts['query'])) {
-        parse_str((string) $parts['query'], $query);
-    }
-
-    foreach ($replacements as $key => $value) {
-        if ($value === null) {
-            unset($query[$key]);
-        } else {
-            $query[$key] = $value;
-        }
-    }
-
-    $queryString = http_build_query($query);
-    return ($queryString === '') ? $path : ($path . '?' . $queryString);
-}
-
 function pluginSettingsPageUrl($fallbackPath, $replacements = [])
 {
     $fallbackPath = trim((string) $fallbackPath);
@@ -128,11 +98,6 @@ function trimValue($value)
     return trim((string) $value);
 }
 
-function isValidDatasetName($dataset)
-{
-    return zfsas_is_valid_dataset_name($dataset);
-}
-
 function datasetPoolName($dataset)
 {
     $dataset = trimValue($dataset);
@@ -142,17 +107,6 @@ function datasetPoolName($dataset)
 
     $parts = explode('/', $dataset, 2);
     return $parts[0];
-}
-
-function normalizeThreshold($value)
-{
-    $value = strtoupper(str_replace(' ', '', trim((string) $value)));
-
-    if (preg_match('/^([0-9]+)([KMGT])B?$/', $value, $match) !== 1) {
-        return null;
-    }
-
-    return $match[1] . $match[2];
 }
 
 function detectInstalledPluginVersion($pluginName)
@@ -200,170 +154,6 @@ function detectInstalledPluginVersion($pluginName)
     }
 
     return 'unknown';
-}
-
-function parseConfigFile($path, $defaults)
-{
-    $config = $defaults;
-
-    if (!is_file($path)) {
-        return $config;
-    }
-
-    $lines = @file($path, FILE_IGNORE_NEW_LINES);
-    if (!is_array($lines)) {
-        return $config;
-    }
-
-    foreach ($lines as $line) {
-        if (!preg_match('/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/', $line, $match)) {
-            continue;
-        }
-
-        $key = $match[1];
-        $raw = trim($match[2]);
-
-        if (!array_key_exists($key, $config)) {
-            continue;
-        }
-
-        if ($raw === '') {
-            $config[$key] = '';
-            continue;
-        }
-
-        if ($raw[0] === '"' && substr($raw, -1) === '"' && strlen($raw) >= 2) {
-            $raw = substr($raw, 1, -1);
-            $raw = str_replace(['\\"', '\\\\'], ['"', '\\'], $raw);
-            $config[$key] = $raw;
-            continue;
-        }
-
-        if ($raw[0] === "'" && substr($raw, -1) === "'" && strlen($raw) >= 2) {
-            $config[$key] = substr($raw, 1, -1);
-            continue;
-        }
-
-        $config[$key] = $raw;
-    }
-
-    return $config;
-}
-
-function parseDatasetsCsv($datasetsCsv, &$warnings = [])
-{
-    $warnings = [];
-    $map = [];
-
-    $parts = explode(',', (string) $datasetsCsv);
-    foreach ($parts as $part) {
-        $entry = trim($part);
-        if ($entry === '') {
-            continue;
-        }
-
-        if (strpos($entry, ':') === false) {
-            $warnings[] = "Ignoring invalid DATASETS entry '{$entry}' (missing ':').";
-            continue;
-        }
-
-        list($datasetRaw, $thresholdRaw) = explode(':', $entry, 2);
-        $dataset = trimValue($datasetRaw);
-        $threshold = normalizeThreshold($thresholdRaw);
-
-        if (!isValidDatasetName($dataset)) {
-            $warnings[] = "Ignoring invalid dataset name '{$dataset}'.";
-            continue;
-        }
-
-        if ($threshold === null) {
-            $warnings[] = "Ignoring invalid threshold '{$thresholdRaw}' for dataset '{$dataset}'.";
-            continue;
-        }
-
-        $map[$dataset] = $threshold;
-    }
-
-    return $map;
-}
-
-function listZfsDatasets(&$errorMessage = null)
-{
-    $errorMessage = null;
-    $datasets = [];
-    $poolNames = [];
-    $poolExitCode = 0;
-
-    @exec('zpool list -H -o name 2>/dev/null', $poolNames, $poolExitCode);
-
-    if ($poolExitCode === 0 && count($poolNames) > 0) {
-        $poolScanErrors = [];
-
-        foreach ($poolNames as $poolLine) {
-            $pool = trimValue($poolLine);
-            if ($pool === '') {
-                continue;
-            }
-
-            $poolOutput = [];
-            $poolListExitCode = 0;
-            // Include both filesystems and zvols, scanning each pool independently.
-            @exec('zfs list -H -o name -t filesystem,volume -r ' . escapeshellarg($pool) . ' 2>/dev/null', $poolOutput, $poolListExitCode);
-
-            if ($poolListExitCode !== 0) {
-                $poolScanErrors[] = $pool;
-                continue;
-            }
-
-            foreach ($poolOutput as $line) {
-                $dataset = trimValue($line);
-                if ($dataset === '' || !isValidDatasetName($dataset)) {
-                    continue;
-                }
-                $datasets[$dataset] = true;
-            }
-        }
-
-        if (count($datasets) > 0) {
-            $list = array_keys($datasets);
-            sort($list, SORT_NATURAL | SORT_FLAG_CASE);
-
-            if (count($poolScanErrors) > 0) {
-                $errorMessage = 'Some pools could not be scanned: ' . implode(', ', $poolScanErrors);
-            }
-
-            return $list;
-        }
-
-        if (count($poolScanErrors) > 0) {
-            $errorMessage = 'Could not auto-discover datasets from these pools: ' . implode(', ', $poolScanErrors);
-        }
-    }
-
-    // Fallback: aggregate list in case per-pool scan is unavailable.
-    $output = [];
-    $exitCode = 0;
-    @exec('zfs list -H -o name -t filesystem,volume 2>/dev/null', $output, $exitCode);
-
-    if ($exitCode !== 0) {
-        if ($errorMessage === null) {
-            $errorMessage = 'Could not auto-discover datasets from ZFS on this page load.';
-        }
-        return [];
-    }
-
-    foreach ($output as $line) {
-        $dataset = trimValue($line);
-        if ($dataset === '' || !isValidDatasetName($dataset)) {
-            continue;
-        }
-        $datasets[$dataset] = true;
-    }
-
-    $list = array_keys($datasets);
-    sort($list, SORT_NATURAL | SORT_FLAG_CASE);
-
-    return $list;
 }
 
 function sortDatasetRows($rows)
@@ -424,7 +214,7 @@ function buildDatasetRows($availableDatasets, $configuredDatasetMap, $sendDestin
         $rows[] = [
             'dataset' => $dataset,
             'pool' => $pool,
-            'selected' => (!$locked && isset($configuredDatasetMap[$dataset])),
+            'selected' => isset($configuredDatasetMap[$dataset]),
             'threshold' => isset($configuredDatasetMap[$dataset]) ? $configuredDatasetMap[$dataset] : '100G',
             'available' => true,
             'locked' => $locked,
@@ -442,7 +232,7 @@ function buildDatasetRows($availableDatasets, $configuredDatasetMap, $sendDestin
         $rows[] = [
             'dataset' => $dataset,
             'pool' => $pool,
-            'selected' => !$locked,
+            'selected' => true,
             'threshold' => $threshold,
             'available' => false,
             'locked' => $locked,
@@ -464,7 +254,7 @@ function buildDatasetRowsFromPost($postedNames, $postedSelected, $postedThreshol
             continue;
         }
 
-        if (!isValidDatasetName($dataset)) {
+        if (!zfsas_auto_dataset_valid($dataset)) {
             continue;
         }
         $seen[$dataset] = true;
@@ -480,7 +270,7 @@ function buildDatasetRowsFromPost($postedNames, $postedSelected, $postedThreshol
         $rows[] = [
             'dataset' => $dataset,
             'pool' => datasetPoolName($dataset),
-            'selected' => (!isset($sendDestinationDatasets[$dataset]) && isset($postedSelected[$index]) && (string) $postedSelected[$index] === '1'),
+            'selected' => isset($postedSelected[$index]) && (string) $postedSelected[$index] === '1',
             'threshold' => strtoupper(str_replace(' ', '', $threshold)),
             'available' => isset($availableSet[$dataset]),
             'locked' => isset($sendDestinationDatasets[$dataset]),
@@ -515,12 +305,12 @@ function buildDatasetsCsvFromPost($postedNames, $postedSelected, $postedThreshol
 
         $selectedCount++;
 
-        if (!isValidDatasetName($dataset)) {
+        if (!zfsas_auto_dataset_valid($dataset)) {
             $errors[] = "Invalid dataset name '{$dataset}'.";
             continue;
         }
 
-        $threshold = normalizeThreshold($postedThresholds[$index] ?? '');
+        $threshold = zfsas_space_target($postedThresholds[$index] ?? '')['value'] ?? null;
         if ($threshold === null) {
             $errors[] = "Dataset '{$dataset}' has an invalid threshold. Use values like 500M, 100G, or 2T.";
             continue;
@@ -734,12 +524,18 @@ $isAjaxSaveRequest = ((defined('ZFSAS_FORCE_AJAX_SAVE') && ZFSAS_FORCE_AJAX_SAVE
 $installedVersion = $isAjaxSaveRequest ? '' : detectInstalledPluginVersion($pluginName);
 $defaultSettingsReturnUrl = pluginSettingsPageUrl($settingsPagePath, ['section' => 'snapshots', 'tab' => 'automation', 'saved' => null]);
 
-$pageConfig = zfsas_config_read_pair($configDir);
+try { $pageConfig = zfsas_config_read_pair($configDir); }
+catch (RuntimeException|JsonException $failure) {
+    $message='Unable to verify saved settings. Check configuration storage and permissions before retrying.';
+    if ($isAjaxSaveRequest) zfsas_emit_marked_json(['ok'=>false,'saved'=>false,'errors'=>[$message],'notices'=>[]],503);
+    echo '<p role="alert">'.$message.'</p>';
+    return;
+}
 $config = array_merge($defaults, $pageConfig['auto']);
 $errors = [];
 $notices = [];
 $datasetParseWarnings = [];
-$configuredDatasetMap = parseDatasetsCsv($config['DATASETS'], $datasetParseWarnings);
+$configuredDatasetMap = array_map(static fn($target) => $target['value'], zfsas_parse_auto_targets($config['DATASETS'], $datasetParseWarnings));
 $availableDatasets = [];
 $sendConfig = $pageConfig['send'];
 $sendParseErrors = [];
@@ -811,10 +607,43 @@ if ($isPostRequest) {
     $postDatasetSelected = (isset($_POST['dataset_selected']) && is_array($_POST['dataset_selected'])) ? $_POST['dataset_selected'] : [];
     $postDatasetThresholds = (isset($_POST['dataset_threshold']) && is_array($_POST['dataset_threshold'])) ? $_POST['dataset_threshold'] : [];
 
+    $explicitEmpty=false;
+    if (isset($_POST['dataset_selection'])) {
+        try {
+            $raw=$_POST['dataset_selection'];
+            if (!is_string($raw) || strlen($raw)>2097152 || $postDatasetNames || $postDatasetSelected || $postDatasetThresholds) {
+                throw new InvalidArgumentException('Invalid or oversized dataset selection.');
+            }
+            $selection=json_decode($raw,true,5,JSON_THROW_ON_ERROR);
+            if (($selection['version'] ?? null)!==1 || ($selection['revision'] ?? null)!==$pageConfig['revision']
+                || !is_array($selection['rows'] ?? null) || !array_is_list($selection['rows'])
+                || count($selection['rows'])!==($selection['count'] ?? null) || $selection['count']>10000) {
+                throw new InvalidArgumentException('Dataset selection is incomplete or stale. Reload and review the saved selection.');
+            }
+            $seen=[];
+            foreach ($selection['rows'] as $row) {
+                if (!is_array($row) || !array_is_list($row) || count($row)!==2 || !is_string($row[0]) || !is_string($row[1])
+                    || !zfsas_auto_dataset_valid($row[0]) || isset($seen[$row[0]]) || strlen($row[1])>32) {
+                    throw new InvalidArgumentException('Invalid or duplicate dataset selection.');
+                }
+                $seen[$row[0]]=true;
+                $postDatasetNames[]=$row[0];$postDatasetSelected[]='1';$postDatasetThresholds[]=$row[1];
+            }
+            $explicitEmpty=$selection['count']===0 && $submitted['SCHEDULE_MODE']==='disabled';
+        } catch (JsonException|InvalidArgumentException $error) { $errors[]=$error->getMessage(); }
+    }
+    $sendDestinationDatasets=zfsas_send_destination_datasets_from_jobs($sendJobs,array_merge($sendDestinationCandidates,$postDatasetNames));
+    foreach ($postDatasetNames as $index=>$name) {
+        if (!is_string($name) || (isset($sendDestinationDatasets[$name]) && ($postDatasetSelected[$index] ?? '')==='1')) {
+            $errors[]='A selected dataset conflicts with a local replication receiver. Review the selection.';
+        }
+    }
     $datasetRows = buildDatasetRowsFromPost($postDatasetNames, $postDatasetSelected, $postDatasetThresholds, $availableDatasets, $configuredDatasetMap, $sendDestinationDatasets);
     $datasetPools = buildDatasetPools($datasetRows);
 
-    if (count($postDatasetNames) === 0) {
+    if ($explicitEmpty) {
+        $submitted['DATASETS']='';
+    } elseif (count($postDatasetNames) === 0) {
         $errors[] = 'Dataset selection data was not submitted. Refresh the page and try again.';
     } else {
         $datasetCsv = buildDatasetsCsvFromPost($postDatasetNames, $postDatasetSelected, $postDatasetThresholds, $errors, $sendDestinationDatasets);
@@ -832,16 +661,12 @@ if ($isPostRequest) {
         $errors[] = zfsas_snapshot_prefix_conflict_message($submitted['PREFIX'], $sendSnapshotPrefix);
     }
 
-    $submitted['KEEP_ALL_FOR_DAYS'] = intInRange($submitted['KEEP_ALL_FOR_DAYS'], 1, 36500, 'Keep all for days', $errors) ?? $submitted['KEEP_ALL_FOR_DAYS'];
-    $submitted['KEEP_DAILY_UNTIL_DAYS'] = intInRange($submitted['KEEP_DAILY_UNTIL_DAYS'], 2, 36500, 'Keep daily until days', $errors) ?? $submitted['KEEP_DAILY_UNTIL_DAYS'];
-    $submitted['KEEP_WEEKLY_UNTIL_DAYS'] = intInRange($submitted['KEEP_WEEKLY_UNTIL_DAYS'], 3, 36500, 'Keep weekly until days', $errors) ?? $submitted['KEEP_WEEKLY_UNTIL_DAYS'];
-
-    if (empty($errors)) {
-        if ((int) $submitted['KEEP_ALL_FOR_DAYS'] >= (int) $submitted['KEEP_DAILY_UNTIL_DAYS'] ||
-            (int) $submitted['KEEP_DAILY_UNTIL_DAYS'] >= (int) $submitted['KEEP_WEEKLY_UNTIL_DAYS']) {
-            $errors[] = 'Retention must follow: keep all < keep daily until < keep weekly until.';
-        }
-    }
+    try {
+        $days=zfsas_retention_days($submitted);
+        $submitted['KEEP_ALL_FOR_DAYS']=(string)$days['keepAll'];
+        $submitted['KEEP_DAILY_UNTIL_DAYS']=(string)$days['keepDaily'];
+        $submitted['KEEP_WEEKLY_UNTIL_DAYS']=(string)$days['keepWeekly'];
+    } catch (InvalidArgumentException $error) { $errors[]=$error->getMessage(); }
 
     if (!in_array($submitted['SCHEDULE_MODE'], ['disabled', 'minutes', 'hourly', 'daily', 'weekly', 'custom'], true)) {
         $errors[] = 'Schedule mode is invalid.';
@@ -878,7 +703,7 @@ if ($isPostRequest) {
 
     if (empty($errors)) {
         if (!is_dir($configDir)) {
-            @mkdir($configDir, 0775, true);
+            @mkdir($configDir, 0700, true);
         }
 
         $saveResult = zfsas_config_save('auto', $configDir, $config, $_POST['config_revision'] ?? null, 'renderConfig', $syncScript);

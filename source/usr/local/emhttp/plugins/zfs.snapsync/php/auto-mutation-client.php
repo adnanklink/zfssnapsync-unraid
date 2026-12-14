@@ -3,8 +3,42 @@ if(PHP_SAPI!=='cli'){http_response_code(404);exit;}
 require_once __DIR__.'/auto-mutation.php';
 require_once __DIR__.'/coordinator-worker-client.php';
 try {
+    if (($argv[1] ?? '') === 'targets') {
+        $csv = stream_get_contents(STDIN);
+        if ($csv === false) throw new RuntimeException('Cannot read the Auto selection.');
+        foreach (zfsas_auto_targets($csv) as $name => $bytes) {
+            echo $name, ':', $bytes, "\n";
+        }
+        exit;
+    }
+    if (($argv[1] ?? '')==='inventory') {
+        [,$mode,$dataset,$prefix,$all,$daily,$weekly,$now]=$argv;
+        if (getenv('ZFSAS_INDIVIDUAL_AUTO')==='1') {
+            $pair=zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
+            if ($pair['revision']!==getenv('ZFSAS_CONFIG_REVISION')) throw new InvalidArgumentException('Auto settings changed during inventory.');
+            zfsas_check_auto_receiver($dataset,$pair['send']);
+        }
+        $config=['PREFIX'=>$prefix,'KEEP_ALL_FOR_DAYS'=>$all,'KEEP_DAILY_UNTIL_DAYS'=>$daily,'KEEP_WEEKLY_UNTIL_DAYS'=>$weekly];
+        $history=zfsas_auto_history(zfsas_auto_inventory($dataset)['rows'],$dataset,$config,(int)$now);
+        foreach ($history as $name=>$row) {
+            echo implode("\t",[$name,$row['created'],$row['used'],$row['written'],$row['holds'],$row['clones'],$row['decision']]),"\n";
+        }
+        exit;
+    }
     $token=(string)getenv('ZFSAS_ATTEMPT_TOKEN');
     if(!preg_match('/^[a-f0-9]{48}$/D',$token))throw new InvalidArgumentException('Missing Auto policy grant.');
+    if (($argv[1] ?? '')==='coverage') {
+        [,$mode,$sequence,$dry,$attempted,$created,$already,$missing,$failed,$deferred]=array_map('intval',$argv);
+        $preview=$dry?$created:0;
+        if ($dry) $created=0;
+        $remaining=$missing+$failed+$deferred;
+        $outcome=($attempted!==$created+$already+$preview+$remaining || (!$dry && !$created && !$already) || $remaining)
+            ? 'validation_failure' : 'success';
+        $message=($dry?'Preview':'Protection')." — $created created, $already verified earlier, $preview planned, $missing missing, $failed inventory failures, $deferred deferred for capacity.";
+        zfsas_coordinator_worker_report('result',$sequence,['outcome'=>$outcome,'message'=>$message,
+            'coverage'=>compact('attempted','created','already','missing','failed','deferred','preview')]);
+        exit;
+    }
     if(($argv[1] ?? '')==='completed') {
         $task=(string)getenv('ZFSAS_TASK_ID');$path=(string)getenv('ZFSAS_AUTO_COMPLETED_FILE');
         if($path!=='/tmp/zfs-snapsync-coordinator/config/'.hash('sha256',$task).'.auto-completed.json' || is_link($path))throw new InvalidArgumentException('Invalid completed Auto capture.');
@@ -24,7 +58,9 @@ try {
         [$action,$snapshot,$scope,$reason,$lowDataset,$required]=array_pad(array_slice($argv,2),6,'');
         if(!in_array($action,['snapshot','delete'],true) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._\/-]*@[A-Za-z0-9_.:+-]+$/D',$snapshot)
             || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/D',$scope))throw new InvalidArgumentException('Invalid Auto policy proposal.');
-        $dataset=explode('@',$snapshot)[0];$inventory=zfsas_auto_inventory($scope);
+        $dataset=explode('@',$snapshot)[0];
+        if ($scope!==$dataset) throw new InvalidArgumentException('Snapshot is outside the selected dataset.');
+        $inventory=zfsas_auto_inventory($scope);
         $proposal=['action'=>$action,'snapshot'=>$snapshot,'policyDataset'=>$scope,
             'datasetGuid'=>trim(ZfsasReplicationInspection::command(['get','-H','-p','-o','value','guid','--',$dataset])),
             'inventoryHash'=>$inventory['hash']];
@@ -33,7 +69,7 @@ try {
             if(!$row)throw new InvalidArgumentException('Auto snapshot disappeared before capture.');
             $proposal+=['guid'=>$row['guid'],'txg'=>$row['txg'],'reason'=>$reason];
             if($reason==='space_pressure') {
-                if(!ctype_digit($required)||strlen($required)>18)throw new InvalidArgumentException('Invalid Auto capacity target.');
+                if((string)(int)$required !== $required || (int)$required < 1)throw new InvalidArgumentException('Invalid Auto capacity target.');
                 $proposal['pressure']=['dataset'=>$lowDataset,'requiredBytes'=>(int)$required];
             }
         }

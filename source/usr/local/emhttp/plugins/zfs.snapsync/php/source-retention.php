@@ -2,7 +2,8 @@
 require_once __DIR__.'/source-retention-policy.php';
 require_once __DIR__.'/replication-membership.php';
 
-function zfsas_source_decimal(string $a,string $b): int { return strlen($a)<=>strlen($b) ?: strcmp($a,$b); }
+require_once __DIR__.'/snapshot-cleanup.php';
+
 /** One bounded inventory per dataset, including explicit property provenance. */
 function zfsas_source_inventory(string $dataset,callable $read): array
 {
@@ -27,7 +28,7 @@ function zfsas_source_inventory(string $dataset,callable $read): array
         if (count($f)!==4) { throw new RuntimeException('Incomplete source ownership metadata.'); }
         if (isset($rows[$f[0]]) && $f[3]==='local') { $rows[$f[0]]['properties'][$f[1]]=$f[2]; }
     }
-    uasort($rows,static fn($a,$b)=>-zfsas_source_decimal($a['txg'],$b['txg']) ?: strcmp($a['snapshot'],$b['snapshot']));
+    zfsas_order_snapshot_history($rows,'txg');
     return $rows;
 }
 function zfsas_source_owned(array $row,string $job,string $datasetGuid): bool
@@ -93,7 +94,7 @@ function zfsas_source_select(array $inventory,array $p,array $receivers): array
     foreach ($inventory as $name=>$row) {
         if (isset($keep[$name])) { $anchors[$name]=$row['guid']; }
         if (!isset($owned[$name])) { continue; }
-        $reason=$keep[$name] ?? ($row['holds']!=='0'?'ZFS hold':($row['clones']!=='-'?'clone or incomplete clone metadata':(zfsas_source_decimal($row['txg'],$verified['txg'])>=0?'newer than verified boundary':'')));
+        $reason=$keep[$name] ?? ($row['holds']!=='0'?'ZFS hold':($row['clones']!=='-'?'clone or incomplete clone metadata':(zfsas_compare_decimal($row['txg'],$verified['txg'])>=0?'newer than verified boundary':'')));
         if ($reason!=='') { $protected[]=['snapshot'=>$name,'reason'=>$reason]; }
         else { $candidates[]=$row; }
     }

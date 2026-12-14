@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/space-target.php';
 /** The Auto policy driver proposes one mutation and waits for its owned result. */
 trait ZfsasCoordinatorAutoMutations
 {
@@ -83,13 +84,12 @@ trait ZfsasCoordinatorAutoMutations
         }
         $dataset=$match[1];
         $scope=$proposal['policyDataset'];
-        if(!in_array($scope,$p['mutationDatasets'],true) || ($dataset!==$scope && !str_starts_with($dataset,$scope.'/'))
-            || ($action==='snapshot' && $dataset!==$scope) || !str_starts_with($match[2],$p['mutationPrefix'])) {
+        if(!in_array($scope,$p['mutationDatasets'],true) || $dataset!==$scope || !str_starts_with($match[2],$p['mutationPrefix'])) {
             throw new InvalidArgumentException('Auto mutation is outside the captured dataset and prefix scope.');
         }
         if($action==='delete' && (!is_string($proposal['guid'] ?? null) || !preg_match('/^[0-9]{1,20}$/D',$proposal['guid'])
             || !is_string($proposal['txg'] ?? null) || !preg_match('/^[0-9]{1,20}$/D',$proposal['txg'])
-            || !in_array($proposal['reason'] ?? '',['age_window','daily_consolidation','weekly_consolidation','space_pressure','zero_change_housekeeping'],true))) {
+            || !in_array($proposal['reason'] ?? '',['age_window','daily_consolidation','weekly_consolidation','space_pressure'],true))) {
             throw new InvalidArgumentException('Auto deletion lacks exact snapshot identity and policy.');
         }
         if($action==='snapshot' && array_intersect(array_keys($proposal),['guid','txg','reason'])) {
@@ -97,8 +97,7 @@ trait ZfsasCoordinatorAutoMutations
         }
         if(($proposal['reason'] ?? '')==='space_pressure') {
             $pressure=$proposal['pressure'] ?? [];
-            if(!in_array($pressure['dataset'] ?? null,$p['mutationDatasets'],true)
-                || !is_int($pressure['requiredBytes'] ?? null) || $pressure['requiredBytes']<1
+            if(!is_array($pressure) || !zfsas_pressure_targets_allow($p['pressureTargets'] ?? [],$dataset,$pressure)
                 || array_diff(array_keys($pressure),['dataset','requiredBytes'])) {
                 throw new InvalidArgumentException('Auto pressure cleanup lacks its captured capacity target.');
             }

@@ -3,6 +3,27 @@
 This file is written for everyday users in plain English.
 It answers one question: "What changed for me?"
 
+## 2026.12.14.01 — Experimental (2026-12-14)
+
+Read the [data-loss warning and migration precautions](README.md) before
+updating from older versions. Test only with disposable data. Dedicated-host
+acceptance and the 48-hour soak remain pending.
+
+- Dataset Migrator verifies the reviewed folders, containers, mounts and both copies before removing the original. It preserves uncertain state for inspection and checks that services and restart policies recover.
+- Migration preview shows the affected container mounts and blocks Start if a folder size is unavailable. The monitor shows the current step and worker log. Overall progress reaches 100% after services recover. Activity shows pending recovery even after reboot.
+- Auto Snapshot applies retention to each selected dataset. Unselected children stay outside cleanup. Activity reports incomplete coverage. Check the free-space target, which can still allow deletion inside the normal retention windows.
+- Retention days and space targets use decimal numbers even with leading zeros. Invalid settings block affected work. Cleanup stops if ZFS cannot establish the order of snapshots within a dataset.
+- Retirement uses the exact selection and count you reviewed. Removing jobs clears their schedule and cleanup approvals. Interrupted settings updates can recover without mixing the two configurations.
+- New calendars wait for the next scheduled time. Weekly backup jobs show weekday and time. A broken job no longer stops other valid jobs. Run all jobs now reports blocked and already active jobs.
+- Auto settings handle large selections and preserve conflicts for you to resolve. Recovery checks the original receiver and snapshots. Keep interrupted Restore targets after reboot and restore to a new name.
+- Activity keeps active work visible under load, shows Auto policy results and retirement separately, and lets you page through long job logs without skipping entries. After a coordinator restart in the same boot, snapshot batches recover their recorded results.
+- Retry for a failed **Take snapshot** checks the name again and opens a new review. **Release plugin hold** now reports an inspection failure when SnapSync cannot confirm the hold state.
+- Older send queue records no longer offer a Retry that cannot run. Inspect the original snapshots and receiver before starting fresh work. Reviewed recovery remains available for eligible transfers.
+- Cancel and Clear protect newer jobs when an older send changes during shutdown. Older queue workers stop if they cannot save the job or verify available space.
+- SSH ports with leading zeros use decimal values. Unsupported spiped jobs remain available for inspection and cannot start a transfer.
+- Installation, removal and cron refresh report failures. Package maintenance blocks migration and boot recovery. A cron failure outside maintenance still lets pending recovery start. Legacy migration checkpoints need manual review.
+- Diagnostics exports only a summary of versions, availability and counts. Review archives before sharing, especially those from older versions.
+
 ## 2026.11.20.04 — Experimental (2026-11-20)
 
 - Job Details opens on Summary with the outcome and available actions. Open Stages for dataset results or Log for recorded output. Switch between job and shared logs in one place.

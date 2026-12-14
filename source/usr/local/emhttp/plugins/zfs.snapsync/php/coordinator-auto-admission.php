@@ -1,4 +1,13 @@
 <?php
+require_once __DIR__.'/space-target.php';
+
+function zfsas_auto_mutation_scope(array $auto): array
+{
+    $targets = zfsas_auto_targets($auto['DATASETS']);
+    return ['individualMutations'=>true, 'mutationPrefix'=>$auto['PREFIX'],
+        'mutationDatasets'=>array_keys($targets), 'pressureTargets'=>$targets];
+}
+
 /** Configuration admission only: no ZFS inspection or mutation. */
 function zfsas_coordinator_auto_command(ZfsasCoordinatorState $journal, array $task, array $config, string $root): array
 {
@@ -31,10 +40,11 @@ function zfsas_coordinator_auto_command(ZfsasCoordinatorState $journal, array $t
         if (file_put_contents($path . '.pending', $parameters[$key]) !== strlen($parameters[$key])
             || !rename($path . '.pending', $path)) { throw new RuntimeException('Cannot publish captured configuration.'); }
     }
-    if(empty($parameters['individualMutations'])) {
-        $parameters['individualMutations']=true;
-        $parameters['mutationDatasets']=array_values(array_unique(array_map(static fn($entry)=>trim(substr($entry,0,strrpos($entry,':'))),explode(',',$config['auto']['DATASETS']))));
-        $parameters['mutationPrefix']=$config['auto']['PREFIX'];
+    if (!isset($parameters['pressureTargets'])) {
+        try { $parameters = zfsas_auto_mutation_scope($config['auto']) + $parameters; }
+        catch (InvalidArgumentException $error) {
+            return ['outcome'=>'validation_failure','reason'=>'configuration','message'=>$error->getMessage()];
+        }
         $journal->state['tasks'][$task['id']]['parameters']=$parameters;
         $journal->commit();
     }
@@ -51,12 +61,16 @@ function zfsas_coordinator_replan_partial_auto(ZfsasCoordinatorState $journal,st
     if(!$run || $run['state']!=='failed' || $run['manual'] || $run['schedule']!=='auto'
         || is_file(zfsas_ops_control_path('paused','auto')) || is_file($configDir.'/maintenance')
         || is_file('/var/run/zfs-snapsync-coordinator/refresh.json'))return;
-    $pair=zfsas_config_read_pair($configDir,true);
+    try { $pair=zfsas_config_read_pair($configDir,true); }
+    catch (RuntimeException|JsonException $error) { return; }
     if(!$pair || $pair['revision']===$run['revision'] || trim($pair['auto']['DATASETS'])==='')return;
+    try {
+        $schedule=ZfsasSchedule::autoConfig($pair['auto']);
+        $scope=zfsas_auto_mutation_scope($pair['auto']);
+    }
+    catch (InvalidArgumentException|JsonException $error) { return; }
     $parameters=['revision'=>$pair['revision'],'autoConfig'=>$pair['rawAuto'],'sendConfig'=>$pair['rawSend'],
-        'prefixHistory'=>$pair['prefixHistory'],'scheduleSpec'=>ZfsasSchedule::autoConfig($pair['auto']),
-        'individualMutations'=>true,'mutationPrefix'=>$pair['auto']['PREFIX'],
-        'mutationDatasets'=>array_values(array_unique(array_map(static fn($entry)=>trim(substr($entry,0,strrpos($entry,':'))),explode(',',$pair['auto']['DATASETS']))))];
+        'prefixHistory'=>$pair['prefixHistory'],'scheduleSpec'=>$schedule] + $scope;
     $journal->replanPartialAuto($runId,$parameters,time());
 }
 

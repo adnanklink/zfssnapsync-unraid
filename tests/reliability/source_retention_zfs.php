@@ -17,7 +17,7 @@ for($i=1;$i<=5;$i++){
  if($i===1){send($source.'@'.$prefix.$i,$lagging);zfsas_replication_snapshot(['source'=>$source,'sourceDatasetGuid'=>$sourceGuid,'snapshotName'=>$prefix.'failed','scheduleId'=>$id,'occurrence'=>'0']);}
 }
 z(['hold','fixture',$source.'@'.$prefix.'2']);z(['clone','-o','mountpoint=none',$source.'@'.$prefix.'3',$argv[1].'/clone']);
-exec('/bin/mount -t tmpfs -o size=8m tmpfs /boot',$output,$code);check($code===0,'Cannot isolate boot fixture');
+exec('/bin/mount -t tmpfs -o size=8m,mode=0755 tmpfs /boot',$output,$code);check($code===0,'Cannot isolate boot fixture');
 $config='/boot/config/plugins/zfs.snapsync';mkdir($config,0770,true);
 $job=['id'=>$id,'source'=>$source,'destination'=>$destination,'frequency'=>'1d','threshold'=>'0G','children'=>'0','transport'=>'local'];
 $slow=$job;$slow['id']='abcdef123456';$slow['destination']=$lagging;

@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/private-storage.php';
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require_once __DIR__.'/coordinator-socket.php';
 require_once __DIR__.'/coordinator-service.php';
@@ -62,8 +63,12 @@ function zfsas_lifecycle_idle(string $root, bool $settled=false, bool $recoverRe
 function zfsas_lifecycle(string $mode): void
 {
     $runtime='/var/run/zfs-snapsync-coordinator';$root='/tmp/zfs-snapsync-coordinator';$maintenance='/boot/config/plugins/zfs.snapsync/maintenance';
-    if(!is_dir($runtime)) mkdir($runtime,0770,true);
-    $lock=fopen($runtime.'/lifecycle.lock','c');
+    zfsas_private_directory($runtime);
+    foreach (['refresh.json','refresh.json.tmp','owner.json','installation-ready'] as $name) {
+        $path=$runtime.'/'.$name;
+        if (file_exists($path) || is_link($path)) zfsas_trusted_file($path);
+    }
+    $lock=zfsas_lock_file($runtime.'/lifecycle.lock');
     if(!$lock || !flock($lock,LOCK_EX|LOCK_NB)) throw new RuntimeException('Another coordinator lifecycle action is running.');
     $mark=static function(string $state,string $message) use($runtime): void {
         $path=$runtime.'/refresh.json';$temp=$path.'.tmp';
@@ -77,31 +82,43 @@ function zfsas_lifecycle(string $mode): void
             if(!$hello['ok'] || !zfsas_service_compatibility($hello['result'])['compatible']) throw new RuntimeException('Package installed but running coordinator does not match.');
             return;
         }
-        if($mode==='prepare') {
-            if(is_file($maintenance)) {
-                // A failed hook leaves this exact installation-owned barrier in place.
-                // An explicit retry may reuse it, but must repeat every idle/ownership
-                // check before replacing files. Never remove the barrier to retry.
-                if(file_get_contents($maintenance)!=='installation') throw new RuntimeException('Maintenance belongs to another operation; installation cannot replace its barrier.');
-            } else {
-                if(!is_dir(dirname($maintenance))) mkdir(dirname($maintenance),0755,true);
-                if(file_put_contents($maintenance,'installation')===false) throw new RuntimeException('Cannot establish installation admission barrier.');
+        $preparing=in_array($mode,['prepare','remove'],true);
+        $target=$mode==='remove'?'removal':'installation';
+        if (is_link($maintenance) || (file_exists($maintenance) && !is_file($maintenance))) {
+            throw new RuntimeException('Unsafe maintenance barrier.');
+        }
+        $prior=is_file($maintenance)?file_get_contents($maintenance):null;
+        if ($preparing) {
+            // Keep the prior barrier intact until every ownership check succeeds.
+            $allowed=$mode==='prepare'?['installation','removal','']:['removal'];
+            if ($prior!==null && !in_array($prior,$allowed,true)) {
+                throw new RuntimeException('Maintenance belongs to another operation.');
+            }
+            if ($prior===null) {
+                if (!is_dir(dirname($maintenance)) && !mkdir(dirname($maintenance),0755,true)) throw new RuntimeException('Cannot create plugin storage.');
+                $handle=fopen($maintenance,'x');
+                if (!$handle || fwrite($handle,$target)!==strlen($target) || !fsync($handle)) throw new RuntimeException('Cannot establish maintenance barrier.');
+                fclose($handle);
                 $createdMaintenance=true;
             }
-            if(is_file($runtime.'/installation-ready'))unlink($runtime.'/installation-ready');
-        } elseif(is_file($maintenance) && $mode!=='activate') { throw new RuntimeException('Explicit installation maintenance is active.'); }
+            if (is_file($runtime.'/installation-ready')) unlink($runtime.'/installation-ready');
+        } elseif ($mode==='activate') {
+            if ($prior!=='installation') throw new RuntimeException('Missing installation-owned admission barrier.');
+        } elseif ($prior!==null) {
+            throw new RuntimeException('Explicit maintenance is active.');
+        }
         try { $hello=zfsas_coordinator_request(['action'=>'handshake'],$runtime.'/control.sock',1); }
         catch(RuntimeException $e) { $hello=['ok'=>false]; }
         $matching=!empty($hello['ok']) && zfsas_service_compatibility($hello['result'])['compatible'];
         if($matching && $mode==='watchdog' && !is_file($runtime.'/refresh.json')) return;
         $mark('pending','Coordinator refresh pending; waiting for existing attempts to finish.');
-        $ownerLock=fopen($runtime.'/owner.lock','c');
+        $ownerLock=zfsas_lock_file($runtime.'/owner.lock');
         $unowned=flock($ownerLock,LOCK_EX|LOCK_NB);
         if(!$unowned) {
             // An older daemon only understands the explicit installation barrier.
             if((empty($hello['result']['build']) || ($hello['result']['protocol'] ?? null)!==1 || !is_array($hello['result']['actions'] ?? null)) && !is_file($maintenance)) throw new RuntimeException('Older coordinator cannot be drained automatically. Retry installation when work finishes.');
             // A socket round trip fences any admission already in progress when the barrier appeared.
-            $status=zfsas_coordinator_request(['action'=>'status'],$runtime.'/control.sock',2);
+            $status=zfsas_coordinator_request(['action'=>in_array('barrier',$hello['result']['actions'] ?? [],true)?'barrier':($hello['ok']?'handshake':'status')],$runtime.'/control.sock',2);
             if(!$status['ok'])throw new RuntimeException('Cannot confirm coordinator admission barrier.');
             zfsas_lifecycle_idle($root,true);
             $owner=json_decode((string)@file_get_contents($runtime.'/owner.json'),true);
@@ -120,7 +137,8 @@ function zfsas_lifecycle(string $mode): void
                 if(count($matches)===1) $owner=$matches[0];
             }
             $current=$owner?ZfsasCoordinatorExecutor::identity((int)$owner['pid']):null;
-            if(!$current || $current['start']!==$owner['start']) throw new RuntimeException('Daemon ownership cannot be verified; ownership retained.');
+            $args=explode("\0",(string)@file_get_contents('/proc/'.($current['pid'] ?? 0).'/cmdline'));
+            if(!$current || $current['start']!==$owner['start'] || !in_array('/usr/local/emhttp/plugins/zfs.snapsync/php/coordinator-daemon.php',$args,true)) throw new RuntimeException('Daemon ownership cannot be verified; ownership retained.');
             // Barrier is established and complete worker groups are gone. Only stop the daemon.
             if(!posix_kill($current['pid'],15)) throw new RuntimeException('Cannot stop idle coordinator.');
             $deadline=microtime(true)+5;
@@ -130,9 +148,18 @@ function zfsas_lifecycle(string $mode): void
         // Restarting an unowned service lets its executor revoke recorded grants
         // and verify complete local/remote shutdown. Package replacement never
         // takes this exception, and unrecorded legacy workers remain blockers.
-        zfsas_lifecycle_idle($root,false,$mode!=='prepare');
-        if($mode==='prepare') return; // Maintenance remains until explicit activation.
-        if($mode==='activate' && is_file($maintenance) && !unlink($maintenance)) throw new RuntimeException('Cannot release installation maintenance.');
+        zfsas_lifecycle_idle($root,false,!$preparing);
+        if ($preparing) {
+            $expected=$createdMaintenance?$target:$prior;
+            if (file_get_contents($maintenance)!==$expected) throw new RuntimeException('Maintenance barrier changed during preflight.');
+            if ($expected!==$target) {
+                // Reconcile only known interrupted removal formats, after idle.
+                $temp=tempnam(dirname($maintenance),'.maintenance-');
+                if (!$temp || file_put_contents($temp,$target)!==strlen($target) || !rename($temp,$maintenance)) throw new RuntimeException('Cannot take over interrupted removal.');
+            }
+            return;
+        }
+        if ($mode==='activate' && (file_get_contents($maintenance)!=='installation' || !unlink($maintenance))) throw new RuntimeException('Cannot release installation maintenance.');
         flock($ownerLock,LOCK_UN);fclose($ownerLock);
         if(is_file($runtime.'/refresh.json')) unlink($runtime.'/refresh.json');
         $detach=__DIR__.'/../scripts/detach-worker.sh';
@@ -147,11 +174,11 @@ function zfsas_lifecycle(string $mode): void
     } catch(Throwable $error) {
         // Polling watchdogs must not erase an explicit install's more useful failure.
         if($mode!=='watchdog' || !is_file($maintenance) || !is_file($runtime.'/refresh.json')) $mark('blocked',$error->getMessage());
-        if($createdMaintenance) unlink($maintenance); // Aborted before package replacement.
+        if($createdMaintenance && file_get_contents($maintenance)===$target) unlink($maintenance); // Aborted before package replacement.
         throw $error;
     } finally { flock($lock,LOCK_UN);fclose($lock); }
 }
 if(realpath($_SERVER['SCRIPT_FILENAME'] ?? '')===__FILE__) {
-    try { $mode=$argv[1] ?? 'watchdog';if(!in_array($mode,['prepare','activate','watchdog','verify'],true))throw new InvalidArgumentException('Invalid lifecycle mode.');zfsas_lifecycle($mode); }
+    try { $mode=$argv[1] ?? 'watchdog';if(!in_array($mode,['prepare','remove','activate','watchdog','verify'],true))throw new InvalidArgumentException('Invalid lifecycle mode.');zfsas_lifecycle($mode); }
     catch(Throwable $e) { fwrite(STDERR,$e->getMessage()."\n");exit(1); }
 }

@@ -4,13 +4,15 @@
 
 Manage snapshots, replicate datasets, and follow storage operations from one Unraid WebGUI. ZFS SnapSync brings scheduled snapshots, retention cleanup, local replication, snapshot browsing, and dataset migration into a shared workspace.
 
-**Beta release `2026.11.20.04` · Requires Unraid 6.12.0 or newer**
+**Published experimental release `2026.12.14.01` · Requires Unraid 6.12.0 or newer**
 
-> **Risk of data loss.** SnapSync is beta software. Retention and cleanup can permanently delete snapshots, and rollback can discard newer changes. Before using SnapSync on important data, keep an independent backup and verify that you can restore from it.
+> **Risk of data loss in older builds, including 2026.11.20.04.** Migration recovery can remove the original after a failed copy. Auto cleanup can delete history on unselected child datasets, and retirement can delete more snapshots than displayed. Avoid Dataset Migrator and automatic recovery, live Auto runs and retirement deletion on valuable pools. Auto runs combine creation with cleanup. Keep an independent backup and test restoring it.
+>
+> **If a migration is pending**, preserve the original folder (including any `.__migration_tmp__.*` copy), the destination and the entire `/boot/config/plugins/zfs.snapsync/dataset_migrator/` directory independently before rebooting, updating or retrying. The boot hook can start recovery automatically. Leave the checkpoint intact. Either copy may be incomplete.
 >
 > You use SnapSync at your own risk. It is provided “as is,” without warranty. To the extent permitted by applicable law, the authors and contributors are not liable for data loss or corruption arising from its use. See the [MIT License](LICENSE).
 
-The `main` channel distributes experimental builds. Dedicated-host testing and the 48-hour soak are still pending. See the [known testing gaps](docs/host-acceptance.md) and [tester checklist](docs/personal-unraid-checklist.md).
+This experimental release includes safeguards for migration, cleanup and retirement. See the [remediation record](AUDIT_REMEDIATION.md) for the changes. Use disposable data for testing. [Dedicated-host testing](docs/host-acceptance.md) and the 48-hour soak are still pending.
 
 ## Install and update
 
@@ -31,7 +33,7 @@ Stop snapshot, replication, and migration work before installing or updating. If
 3. In **Schedule & history**, choose when to run and how much history to retain. Expand **Advanced: naming and Dry Run** if you want to inspect planned actions before making changes.
 4. Review the settings and choose **Save automation**. Use **Run now** or wait for the first scheduled occurrence.
 5. Follow the run in **Activity**, then browse its snapshots under **Snapshots**.
-6. To test backup copies, open **Backup copies → Add job**. Choose a source and disposable destination, review the schedule and history settings, and choose **Create job**. **Run all jobs now** starts the saved jobs.
+6. To test backup copies, open **Backup copies → Add job**. Choose a source and disposable destination, review the schedule and history settings, and choose **Create job**. **Run all jobs now** requests the eligible saved jobs.
 
 After setup, Automatic snapshots shows four summaries: **Data**, **Schedule**, **History to keep**, and **Advanced**. Choose **Edit** beside a section to see its fields directly, then **Save automation** or **Cancel**. There is no extra dropdown inside these section editors.
 
@@ -50,6 +52,8 @@ New installations start with no Auto Snapshot datasets selected and its schedule
 | **Help** | Find guidance and support links. |
 
 Activity shows native replication phases and, for new transfers, estimated stream progress, bytes sent, and sampled send speed. Percentages are estimates for the reported transfer, not an overall recursive-job completion guarantee; receiver verification still determines success. Older workers and network paths may provide fewer metrics.
+
+In **Activity**, filter by **Automatic snapshots** or **Dataset retirement** to follow those operations. For an Auto run, open **Details → Stages → Evaluate snapshot policy** to see what ran. On a failure, check the recorded diagnostic in **Details**. Use **Older entries** and **Newer entries** in the job log to move through long output. The number of entries on a page depends on their size.
 
 The interface adapts to light and dark Unraid themes and smaller screens. Runtime views describe the current boot, not a permanent historical ledger.
 
@@ -106,7 +110,7 @@ In **Needs attention**, open an alert and choose **Dismiss from Needs attention*
 
 ## Snapshots and retention
 
-Auto Snapshot creates snapshots for selected datasets and applies three retention windows. Defaults are:
+Select each dataset explicitly, including each child you want to protect. Auto Snapshot creates and cleans up snapshots on those exact datasets. It evaluates each dataset's managed snapshots in ZFS creation transaction order and protects its newest point. Zero Written alone never overrides normal retention. The default windows are shown below.
 
 | Snapshot age | Normal retention |
 | --- | --- |
@@ -115,9 +119,17 @@ Auto Snapshot creates snapshots for selected datasets and applies three retentio
 | After 30 days, through 183 days | Keep one per week. |
 | Older than 183 days | Eligible for cleanup, subject to protection checks. |
 
-Configure these windows in the WebGUI. Automatic cleanup uses managed snapshot prefixes and excludes protected snapshots. Holds, clones, replication references, and incomplete metadata can prevent deletion.
+Enter the three windows as increasing whole numbers from 1 to 36,500 days. Days are decimal, so `010` means ten days. This also applies when editing backup retention. Existing backup settings with zero-day windows can still be read.
 
-Auto Snapshot's free-space cleanup is separate from age-based retention. It can consider eligible snapshots from other selected datasets on the same pool when they can relieve the relevant space constraint. Unselected datasets are excluded. Local replication has a narrower policy, described below.
+Automatic cleanup uses managed snapshot prefixes and excludes protected snapshots. Holds, clones, replication references and incomplete metadata can prevent deletion. If ZFS reports missing, repeated or invalid creation transaction numbers within one dataset, SnapSync stops planning cleanup for that history. Refresh the inventory and investigate the metadata before retrying.
+
+Enter Auto and backup free-space targets as whole decimal numbers with a binary unit (`K`, `M`, `G` or `T`). For example, `010G` and `10G` both mean 10 GiB.
+
+**Free-space cleanup can delete snapshots inside the normal retention windows.** A positive Auto target allows older eligible managed points to be removed, including on another selected dataset with a positive target when it can relieve the same pool or quota constraint. Set a dataset's target to `0G` to exclude it from this cleanup. Age-based retention still applies. Backup jobs have their own space policy.
+
+Check Activity for coverage. If only some selected datasets get verified snapshots, the run reports **Partial coverage**. A live run with no verified coverage fails. Review missing datasets, inventory errors and space constraints before relying on a run. Dry Run is a preview.
+
+Resolve conflicts with local backup destinations explicitly. A conflicting saved selection stays visible until you change it or the job. An independent SSH receiver can use the same name. Workers check the actual receiver identity, including SSH connections back to the local pool.
 
 ### Browse and review actions
 
@@ -128,21 +140,27 @@ Snapshot Manager works on one dataset at a time, with search, filters, and pagin
 - Cleanup previews make no changes, expire after five minutes, and bind approval to exact names and GUIDs. Changed configuration or identities require review or cause items to be skipped.
 - Explicit requests contain at most 500 identities, and batches execute in chunks of at most 50. Failed-only retry opens a fresh review.
 
+If **Take snapshot** fails, refresh the inventory before retrying. Retry checks that the original name is still available and asks you to approve it again. If the name now exists, inspect that snapshot first. Choose a different name for a new snapshot.
+
+If SnapSync cannot verify a snapshot's identity or read all its holds, it stops that item. Refresh the inventory and check the hold tags before retrying. A failed inspection leaves the hold state unconfirmed.
+
 **Used** and **Written** are different ZFS measurements. Zero does not mean a snapshot is empty, and Written totals do not predict how much space deletion will reclaim.
 
 ## Stop managing a dataset and remove its history
 
 In **Snapshots**, choose the dataset, then **Stop automation and clean up…**.
 Review the Auto Snapshot selection and backup jobs to remove. **Stop automation**
-saves those configuration changes; it does not delete snapshots. Runs belonging
+removes those selections and the retired jobs' schedules, cleanup policies and
+source retention approvals. This step leaves snapshots intact. Runs belonging
 entirely to that scope are canceled and shutdown is verified. Mixed-scope work must
-finish or be canceled separately in Activity. Recursive jobs and ancestor Auto
-cleanup must be resolved separately so child datasets remain outside this workflow.
+finish or be canceled separately in Activity. Resolve recursive jobs separately.
 
 Review the source and destinations, then choose **Delete N snapshots**. SnapSync
-history is selected initially by its known naming prefixes; review legacy names
-carefully. Manual/other-tool snapshots start unselected. Only the captured selection
-is authorized, and the review expires after five minutes. Dataset contents and child
+history starts selected by its known naming prefixes where eligible. Review legacy
+names carefully. Other snapshots start unselected. The review fixes exclusions across
+all pages and binds your changes to the displayed count. An expiring protection
+cannot add an item. Refresh the review if eligibility changes. Approval expires
+after five minutes. Dataset contents and child
 datasets remain intact. Destination snapshots are deleted first; a destination
 failure prevents source deletion and leaves automation stopped.
 
@@ -166,7 +184,7 @@ A backup job specifies a source, destination, schedule, whether to include child
 
 **Shared backup settings** has **History**, **Connection**, and **Performance** tabs with its own **Save shared settings** action. These settings apply to all jobs. SSH connection setup opened from a job returns to the preserved job draft after saving; it does not create or save that job. A job save does not apply unrelated shared-setting drafts.
 
-**Run all jobs now** runs saved jobs. Each row’s **Actions** menu contains schedule pause/resume, applicable recovery review, and removal. Monitor execution in **Activity**.
+**Run all jobs now** reports accepted, already active and blocked jobs. If none can run, check the message for pauses, configuration errors or required recovery. Each row’s **Actions** menu contains schedule pause/resume, applicable recovery review, and removal. Monitor execution in **Activity**.
 
 Local and SSH scheduled jobs and configured-job Run Now use coordinator-owned preparation, cleanup, space checks, transfer, and verification. Recursive membership is captured for the run, and every expected child must report verified success before the run completes. Snapshot Manager also supports explicit local sends and validated Retry of interrupted receives.
 
@@ -176,11 +194,19 @@ For an unfinished local or SSH receive, choose **Review recovery** in Details or
 
 Reviews are stored in RAM. After reboot, a fresh explicit review can inspect current interrupted receives, but missing history does not authorize retrying other snapshots. Configuration or identity changes require another review. SnapSync never automatically discards an interrupted receive or forces receiver rollback.
 
+Older queue records lack the evidence required for **Retry**. Keep the failure details and check the source snapshots and receiver for interrupted work. Use **Review recovery** when available. If no recovery is pending, start a new operation in **Backup copies** or **Snapshots**. Resuming a schedule leaves the old run canceled.
+
 Replication checkpoints use a separate prefix from Auto Snapshot. The defaults are `snapsync-auto-` and `snapsync-send-`. Prefixes must differ and neither may begin with the other. Changing a prefix does not rename or delete existing snapshots.
 
 SnapSync verifies destination identity, snapshot GUIDs, incremental bases, and resume targets. It does not automatically destroy a destination or force receive rollback to make a transfer succeed. An existing receiver without a suitable base requires explicit resolution.
 
-SSH receivers require ordinary Linux OpenZFS and working key-based SSH access with a trusted host key. The receiver helper runs temporarily; no permanent SnapSync installation is required. Each operation binds the verified host key, pool identity and boot identity. Changed or unavailable receiver identity blocks mutation. Cancel remains pending until remote shutdown is verified. The incomplete spiped transport remains hidden from the WebGUI.
+SSH receivers require ordinary Linux OpenZFS and working key-based SSH access with a trusted host key. The receiver helper runs temporarily. Each operation binds the verified host key, pool identity and boot identity. Changed or unavailable receiver identity blocks mutation. Cancel remains pending until remote shutdown is verified. The incomplete spiped transport remains hidden from the WebGUI and cannot be activated. Review any legacy spiped configuration before switching to a supported transport.
+
+### Backup protection and writable restores
+
+Backup sends set the destination dataset to `readonly=on`. Native local sends also protect existing receivers before transfer and verify the property at completion, including already-received retries. Scheduled recovery retries remain backup operations. Network backup receive commands request the same read-only property. This applies when work runs, not as an installation-time sweep of existing datasets. It does not undo existing receiver divergence.
+
+In Snapshot Manager, **Send** creates a protected backup. **Restore** sends the selected snapshot to a **new writable dataset** below an existing parent. Choose the snapshot on the surviving backup. The original source need not exist. Restore does not replace an existing dataset, change the backup's properties, or recursively restore child datasets. Retry preserves the original backup/restore purpose. Receives remain unmounted (`-u`). Mount a restored dataset at the intended path when ready to activate it. Restore handles one snapshot at a time.
 
 ### Source snapshot retention
 
@@ -215,17 +241,23 @@ Auto Details shows recorded policy evaluation, cleanup and snapshot creation. Ea
 
 Auto Snapshot offers interval, daily, weekly, and custom five-field cron schedules. Replication offers its configured intervals and daily/weekly start-time controls, using the host timezone.
 
-New elapsed intervals start one interval after Save. Run Now and completion times do not shift their cadence. Existing schedule formats preserve their timing until explicitly converted. Missed local scheduled occurrences coalesce into one latest catch-up; a job cannot overlap its own active run. Exhausted retries leave the occurrence accepted so it is not immediately recreated.
+New elapsed intervals start one interval after Save. New, converted or changed calendars first run at the next matching time strictly after Save. Unrelated edits, Run Now and completion times preserve the cadence. Existing schedule formats preserve their timing until explicitly converted. Missed scheduled occurrences coalesce into one latest catch-up. A job cannot overlap its own active run. Exhausted retries leave the occurrence accepted so it is not immediately recreated.
 
 Canceling an automatic or configured replication run persistently pauses its schedule until **Resume**. The cancellation decision is saved before workers are signaled. Activity distinguishes that committed decision from verified worker shutdown. A snapshot already deleted before cancellation cannot be restored by canceling the run.
 
-Configuration saves are atomic and revision checked. If another page changed the settings, reload before saving. The UI reports configuration-save success separately from scheduler-application success.
+Settings saves check the revision you reviewed. If another page changed it, reload before saving. An interrupted two-file retirement save must finish or be repaired before dependent work can proceed. A malformed job blocks that job. Invalid shared retention or worker limits suspend new work that depends on them. You can still inspect and cancel active runs. Correct the reported settings and check the next planned occurrence. The UI reports configuration-save success separately from scheduler-application success. Check cron errors even after a successful save.
 
 ## Coordinator updates
 
 Installation checks for active work before replacing package files. If a transfer, pipeline child, or unverified owner remains, the installed release stays intact and the update reports that it must be retried after work finishes. Updates do not cancel transfers to load newer code.
 
-The coordinator reports its running build, protocol, and supported actions. The root watchdog blocks new attempts when a supported service needs refresh, lets existing attempts finish, verifies complete process groups, then restarts it. Queued work retains its identity and goes through normal admission checks. History, command receipts, pauses, configuration, and permanent lock files are preserved. Automatic refresh coordination stays in RAM; only explicit installation uses the persistent maintenance barrier.
+The coordinator reports its running build, protocol and supported actions. One root watchdog blocks new attempts when a supported service needs refresh, lets existing attempts finish, verifies complete process groups, then restarts it. Queued work retains its identity and goes through normal admission checks. Normal restarts preserve history, command receipts, pauses, configuration and permanent lock files.
+
+Automatic refresh uses RAM. Explicit installation and removal use a persistent `maintenance` file containing `installation` or `removal`. Removal stops if shutdown, cron refresh or package removal fails. Retry through the plugin installer once idle. It recognizes interrupted removal and older empty markers after ownership checks. Leave unfamiliar markers in place for investigation.
+
+Finish interrupted package changes before starting a migration. While maintenance is active, the disks-mounted hook leaves schedules and pending migration recovery alone. A running migration, including the boot delay, blocks package replacement and removal. Outside maintenance, a scheduler refresh failure is reported separately and pending recovery can still start. Check migration status before retrying.
+
+Authoritative files and the control socket require protected root-owned storage. Installation checks effective flash permissions. Inspect any reported `snapsync-review.*/legacy` directories and `/tmp/zfs-snapsync-ops/legacy-review-required/` **before reboot**. Older writable runtime records and legacy queue files are retained in RAM for inspection. Obtain fresh approval for pending actions. Keep any legacy migration checkpoint and companion files together.
 
 Older coordinators without the handshake require an explicit installation retry when idle. Details and recovery explain unavailable capabilities immediately. Transient loading failures offer **Retry loading**, and previously loaded content is labeled stale. Status and log GET requests never start or refresh the service. Completed job logs, closed dialogs, and hidden pages stop polling.
 
@@ -233,25 +265,36 @@ Installation separately verifies the hook and the new service handshake. An inst
 
 ## Runtime state and recovery
 
-Recurring queues, progress, batch manifests, and coordinator history live in RAM. Boot flash stores configuration, explicit control decisions such as Cancel/Resume, and essential migration recovery checkpoints.
+Recurring queues, progress, reviews, batch manifests and coordinator history live in RAM. History normally retains up to 1,000 settled runs within 30 days. Active work and evidence needed for recovery or unfinished cleanup can stay longer. Compact command receipts survive for the boot. Boot flash stores configuration, explicit decisions such as Cancel/Resume, and essential migration recovery checkpoints.
 
 | Event | What to expect |
 | --- | --- |
 | Coordinator restart in the same boot | RAM records can be recovered after old worker shutdown is verified. |
 | Host reboot or power loss | Runtime history is lost. Automatic work plans again from current configuration and ZFS metadata. |
 | Interrupted manual send | Explicit recovery review and validated Retry are required; it is not automatically resumed after reboot. |
-| Interrupted snapshot batch | Review again; earlier per-item results may no longer be available. |
+| Interrupted writable Restore | In the same boot, use Retry if offered with the original history and unchanged settings. After reboot, preserve the partial target and start a fresh Restore to a different new dataset. |
+| Interrupted snapshot batch | During the same boot, the coordinator rebuilds the displayed item results from its journal. Check any item flagged for review. After reboot, inspect current snapshots and review a new selection. |
 | Saved schedule pause | Remains paused across reboot until Resume. |
 
 Exactly-once scheduling across reboot is not guaranteed. Discovered snapshots or resume tokens do not recreate manual execution approval.
+
+Automatic snapshot Job logs include stdout and stderr captured per attempt in RAM (up to 64 KiB retained, with Details showing the latest 12 KiB per attempt). The shared Auto log shows the latest category summary. Captured output follows attempt-history retention and disappears on reboot. Jobs run before this capture was introduced cannot recover their discarded worker output.
 
 ## Dataset Migrator
 
 **Settings → Dataset Migrator** turns top-level folders into child datasets. For example, separate application folders in an `appdata` dataset can become datasets with independent snapshot histories.
 
-Follow **Select data → Review → Run**: choose a parent dataset, generate a preview, review the proposed folders and container handling, and acknowledge the plan before starting. The migrator checks names and existing datasets, records container restoration information, stops affected containers, copies data, verifies it with manifests and checksums, then restores container settings and restarts them.
+Use only disposable data during qualification. A working Docker service and rsync are required, even if no containers use the folders. Stop external writers, mover activity and watchdogs that could restart containers. Keep them stopped through recovery. Allow room for both copies.
 
-Verification can take time. Stop external watchdogs that could restart containers during migration. If space becomes insufficient, the migration can wait for space before continuing. Recovery checkpoints survive reboot; recurring progress does not.
+1. Follow **Select data → Review → Run**. Check the parent, eligible folders, container mounts and restart policies. If a size is **Unavailable**, check folder access and preview again. Start is disabled until all eligible folders can be measured and the container inspection succeeds. Changes to the reviewed plan require another preview.
+2. The worker records the restart policy and stops only the reviewed container IDs for the batch. It renames the original folder with a `.__migration_tmp__.*` suffix, checks the new child dataset and mount, copies data and verifies checksums, metadata and file manifests before removing the preserved source. It can wait for space. It never recursively destroys a dataset to undo a failed creation.
+3. Completion also requires restoration of the affected services and restart policies. A failed restart can leave a service-only checkpoint. Recovery retries restoration without copying the data again. Preview any remaining folders after recovery.
+
+**Monitor migration** shows the current step and recent worker log. Overall progress weights each folder equally and stays below 100% until service restoration succeeds. If startup cannot be confirmed, check this view before trying again. After completion, choose **Back to selection** to review another dataset.
+
+**On interruption**, preserve both copies and the checkpoint before any reboot or retry. Inspect `/var/log/zfs_snapsync_migrate_datasets.log` and the migration status. A pending checkpoint blocks new migrations and appears in Activity and Dataset Migrator even after the in-memory status is lost. The file `/boot/config/plugins/zfs.snapsync/dataset_migrator/recovery.env` contains version 3 JSON despite its name. Never source it as shell code. Legacy, untrusted or ambiguous state requires manual review.
+
+The disks-mounted hook starts pending recovery with a default 900-second delay. The worker rechecks the parent and relevant folder, mount, target and container identities after waiting. A resumed copy fills missing files and verifies both trees. Conflicting files, uncertain ownership or interrupted source removal require inspection. Do not assume that the temporary source or destination alone is complete.
 
 ## Testing and known limitations
 
@@ -259,7 +302,7 @@ Earlier testing builds passed reliability and stage-one suites, actual PHP endpo
 
 The traced native anchor-cleanup fixture ran with `/boot` read-only and recorded no file-write opens or path-metadata mutation attempts on boot flash. This is scoped evidence, not verification of every plugin path.
 
-The candidate’s deterministic suites cover native SSH ownership, shared cleanup, individual Auto mutations, partial continuation, daemon loss and 10,000-task journal behavior. These checks do not certify real receiver/pool behavior or a production release. Remaining gates include dedicated Unraid 6.12.0 and stable 7.x installation/reboot tests, a separate Linux OpenZFS receiver, real-pool fault/scale checks, access from another host and a 48-hour soak. Manual authority is never reconstructed after reboot; exactly-once execution is not promised. Track evidence in [production readiness](docs/production-readiness.md).
+The test suite includes isolated fixtures for migration faults, SSH ownership, shared cleanup, Auto coverage, partial continuation, daemon loss and 30,000-task status and journal behavior. Remaining gates include dedicated Unraid 6.12.0 and stable 7.x installation and reboot tests, a separate Linux OpenZFS receiver, real-pool fault and scale checks, external WebGUI access and a 48-hour soak. See [production readiness](docs/production-readiness.md).
 
 For initial host testing, use disposable source and destination datasets. Exercise a snapshot run, a local transfer, Cancel/Resume, and recovery behavior before enabling recurring work. Keep low-space anchor cleanup off until you have reviewed its retention tradeoff.
 
@@ -273,7 +316,7 @@ Enable **Settings → Interface → Show SnapSync in the Unraid navigation**, sa
 
 Download diagnostics from **Settings → Diagnostics** and report SnapSync problems in [this repository's issue tracker](https://github.com/adnanklink/zfssnapsync-unraid/issues).
 
-Include the SnapSync version, Unraid version, operation involved, expected and actual behavior, reproduction steps, and the diagnostics archive. The archive includes redacted configuration, logs, runtime state, and read-only ZFS/system summaries. Review it before sharing.
+Include the SnapSync and Unraid versions, operation, expected and actual behavior and reproduction steps. The source build exports a ZIP containing only `summary.json`, with version information, availability and aggregate counts. It excludes configuration, logs, names, paths and tokens. **Older releases can expose dataset names in diagnostics.** Review every archive before sharing. Inspect detailed logs locally and redact any excerpts separately.
 
 ## Development
 
@@ -290,7 +333,7 @@ cd zfssnapsync-unraid
 
 Update `VERSION`, [CHANGELOG.md](CHANGELOG.md), and `zfs.snapsync.plg.in` for each release. The build verifies package contents and generates the manifest, package, and icon. Commit generated artifacts separately from source changes. Building or pushing source alone does not publish an installable update.
 
-Verification runs on pushes and pull requests. The candidate build workflow is manually dispatched; production-ready promotion requires recorded host acceptance; experimental main releases explicitly record pending acceptance and never replaces an existing package version. Endpoint and ZFS tests require the documented disposable test environment; they use production-style paths and must not be run casually on a live Unraid host.
+Verification runs on pushes and pull requests. Dispatch the candidate workflow manually. Production promotion requires [recorded host acceptance](docs/host-acceptance.md). Experimental releases must declare pending acceptance and use a new version. Run production-path fixtures only in the [documented disposable environment](tests/README.md).
 
 ## Support development
 
@@ -308,11 +351,3 @@ SnapSync is developed independently. Please report SnapSync-specific issues in t
 ## License
 
 [MIT License](LICENSE). Original copyright and license notices are retained.
-
-### Backup protection and writable restores
-
-Backup sends set the destination dataset to `readonly=on`; native local sends also protect existing receivers before transfer and verify the property at completion, including already-received retries. Scheduled recovery retries remain backup operations. Network backup receive commands request the same read-only property. This applies when work runs, not as an installation-time sweep of existing datasets. It does not undo existing receiver divergence.
-
-In Snapshot Manager, **Send** creates a protected backup. **Restore** sends the selected snapshot to a **new writable dataset** below an existing parent. Choose the snapshot on the surviving backup; the original source need not exist. Restore does not replace an existing dataset, change the backup's properties, or recursively restore child datasets. Retry preserves the original backup/restore purpose. Receives remain unmounted (`-u`); mount a restored dataset at the intended path when ready to activate it. This is a single-snapshot restore action, not a complete disaster-recovery wizard.
-
-Automatic snapshot Job logs include stdout and stderr captured per attempt in RAM (up to 64 KiB retained; Details shows the latest 12 KiB per attempt). The shared Auto log remains the latest category summary, not the selected job’s history. Captured output follows attempt-history retention and disappears on reboot. Jobs run before this capture was introduced cannot recover their discarded worker output.

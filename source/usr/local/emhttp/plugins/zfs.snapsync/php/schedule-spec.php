@@ -5,13 +5,13 @@ final class ZfsasSchedule
     public static function validate(array $spec): array
     {
         if (($spec['version'] ?? null) !== 1) { throw new InvalidArgumentException('Unsupported schedule version.'); }
-        if (isset($spec['notBefore']) && !is_int($spec['notBefore'])) { throw new InvalidArgumentException('Invalid schedule activation time.'); }
+        if (isset($spec['notBefore']) && (!is_int($spec['notBefore']) || $spec['notBefore']<0 || $spec['notBefore']>253402300799)) { throw new InvalidArgumentException('Invalid schedule activation time.'); }
         $kind = $spec['kind'] ?? '';
         if (!in_array($kind, ['disabled', 'interval', 'daily', 'weekly', 'cron', 'legacy_interval', 'legacy_window'], true)) { throw new InvalidArgumentException('Invalid schedule kind.'); }
         if ($kind === 'legacy_window' && !in_array($spec['seconds'] ?? null, [21600,43200,86400,604800], true)) { throw new InvalidArgumentException('Invalid legacy send interval.'); }
         if (in_array($kind, ['interval', 'legacy_interval'], true)) {
             if (!is_int($spec['seconds'] ?? null) || $spec['seconds'] < 60 || $spec['seconds'] > 366 * 86400
-                || !is_int($spec['anchor'] ?? null)) { throw new InvalidArgumentException('Interval requires integer seconds and a Save anchor.'); }
+                || !is_int($spec['anchor'] ?? null) || $spec['anchor']<0 || $spec['anchor']>253402300799) { throw new InvalidArgumentException('Interval requires integer seconds and a Save anchor.'); }
         }
         if (in_array($kind, ['daily', 'weekly'], true)) {
             if (!is_int($spec['hour'] ?? null) || !is_int($spec['minute'] ?? null) || $spec['hour'] < 0 || $spec['hour'] > 23 || $spec['minute'] < 0 || $spec['minute'] > 59) {
@@ -19,7 +19,10 @@ final class ZfsasSchedule
             }
             if ($kind === 'weekly' && (!is_int($spec['day'] ?? null) || $spec['day'] < 0 || $spec['day'] > 6)) { throw new InvalidArgumentException('Invalid weekday.'); }
         }
-        if ($kind === 'cron') { self::cron((string) ($spec['expression'] ?? '')); }
+        if ($kind === 'cron') {
+            if (!is_string($spec['expression'] ?? null)) throw new InvalidArgumentException('Invalid cron expression.');
+            self::cron($spec['expression']);
+        }
         return $spec;
     }
 
@@ -140,7 +143,9 @@ final class ZfsasSchedule
     public static function autoConfig(array $config): array
     {
         if (!empty($config['SCHEDULE_SPEC'])) {
-            return self::validate(json_decode($config['SCHEDULE_SPEC'], true, 32, JSON_THROW_ON_ERROR));
+            $stored=json_decode($config['SCHEDULE_SPEC'],true,32,JSON_THROW_ON_ERROR);
+            if (!is_array($stored)) throw new InvalidArgumentException('Invalid Auto schedule document.');
+            return self::validate($stored);
         }
         $mode = strtolower($config['SCHEDULE_MODE'] ?? 'disabled');
         $expression = match ($mode) {
@@ -165,7 +170,11 @@ final class ZfsasSchedule
         if (!$convert && !$isNew && (empty($previous['SCHEDULE_SPEC']) || !empty($existing['legacy']))) {
             // Legacy recurrence remains legacy even when unrelated settings save.
             unset($submitted['SCHEDULE_SPEC']);
-            return self::autoConfig($submitted);
+            $legacy=self::autoConfig($submitted);
+            $old=$existing; unset($old['notBefore']);
+            if ($old==$legacy) return $existing;
+            if ($legacy['kind']==='cron') $legacy['notBefore']=$now+1;
+            return $legacy;
         }
         $spec = ['version' => 1, 'kind' => 'disabled'];
         if (in_array($mode, ['minutes', 'hourly'], true)) {
@@ -178,6 +187,12 @@ final class ZfsasSchedule
             if ($mode === 'weekly') { $spec['day'] = (int) $submitted['SCHEDULE_WEEKLY_DAY']; }
         } elseif ($mode === 'custom') {
             $spec = ['version' => 1, 'kind' => 'cron', 'expression' => $submitted['CUSTOM_CRON_SCHEDULE']];
+        }
+        if (in_array($spec['kind'],['daily','weekly','cron'],true)) {
+            $old=$existing; unset($old['notBefore']);
+            if (!$convert && !$isNew && $spec==$old) return $existing;
+            // Preview is strictly after Save, including saves exactly on the minute.
+            $spec['notBefore']=$now+1;
         }
         return self::validate($spec);
     }

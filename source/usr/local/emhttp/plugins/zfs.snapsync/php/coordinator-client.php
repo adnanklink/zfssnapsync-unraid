@@ -4,7 +4,7 @@ require_once __DIR__ . '/coordinator-socket.php';
 function zfsas_coordinator_ensure(): void
 {
     try {
-        $reply=zfsas_coordinator_request(['action'=>'status'], '/var/run/zfs-snapsync-coordinator/control.sock', .5);
+        $reply=zfsas_coordinator_request(['action'=>'handshake'], '/var/run/zfs-snapsync-coordinator/control.sock', .5);
         if ($reply['ok']) return;
     } catch (RuntimeException $error) {}
     throw new RuntimeException('Coordinator is unavailable. The root watchdog will retry startup; inspect its log if this persists.');

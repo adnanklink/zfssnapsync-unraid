@@ -1,11 +1,15 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/private-storage-lib.sh
 # Installation only, after verified worker shutdown. Never execute old authority.
 set -euo pipefail
 config_dir="${ZFSAS_LEGACY_CONFIG_DIR:-/boot/config/plugins/zfs.snapsync}"
 ops_root="${ZFSAS_RUNTIME_OPS_DIR:-/tmp/zfs-snapsync-ops}"
 migrator_root="${ZFSAS_RUNTIME_MIGRATOR_DIR:-/tmp/zfs-snapsync-migrator}"
 failed_logs="${ZFSAS_RUNTIME_FAILED_LOGS_DIR:-/var/log/zfs-snapsync-failed-sends}"
-mkdir -p "$ops_root/legacy-review-required" "$ops_root/status" "$migrator_root" "$failed_logs"
+for dir in "$ops_root" "$ops_root/legacy-review-required" "$ops_root/status" "$migrator_root" "$failed_logs"; do
+  zfsas_private_dir "$dir"
+done
 # A checkpoint's legacy TSV companions remain recovery inputs until it finishes.
 for name in status.env logs; do
   if [[ -e "$config_dir/dataset_migrator/$name" && ! -e "$ops_root/legacy-review-required/migrator-$name" ]]; then
@@ -35,4 +39,4 @@ if [[ -d "$config_dir/failed_send_logs" ]]; then
   done
   rmdir "$config_dir/failed_send_logs" 2>/dev/null || true
 fi
-chown -R nobody:users "$ops_root/legacy-review-required" "$failed_logs" "$migrator_root" 2>/dev/null || true
+chmod 0700 "$ops_root/legacy-review-required" "$failed_logs" "$migrator_root"

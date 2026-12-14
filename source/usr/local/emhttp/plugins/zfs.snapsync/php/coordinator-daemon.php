@@ -1,7 +1,9 @@
 <?php
+require_once __DIR__.'/private-storage.php';
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require_once __DIR__ . '/coordinator-socket.php';
 require_once __DIR__ . '/coordinator-service.php';
+require_once __DIR__.'/coordinator-summary.php';
 $service = zfsas_service_handshake();
 require_once __DIR__ . '/coordinator-executor.php';
 require_once __DIR__ . '/coordinator-remote-shutdown.php';
@@ -25,24 +27,47 @@ $root = '/tmp/zfs-snapsync-coordinator';
 $runtime = '/var/run/zfs-snapsync-coordinator';
 $configDir = '/boot/config/plugins/zfs.snapsync';
 if (is_file($configDir . '/maintenance')) { exit(0); }
-if (!is_dir($runtime)) { mkdir($runtime, 0770, true); }
-$owner = fopen($runtime . '/owner.lock', 'c');
+zfsas_private_directory($runtime);
+$owner = zfsas_lock_file($runtime . '/owner.lock');
 if (!$owner || !flock($owner, LOCK_EX | LOCK_NB)) { exit(0); }
 file_put_contents($runtime.'/owner.json', json_encode(ZfsasCoordinatorExecutor::identity(getmypid()), JSON_THROW_ON_ERROR));
 $journal = new ZfsasCoordinatorState($root);
 $deletion = new ZfsasCoordinatorDeletion($journal, $root);
 $config = null; $nextConfigCheck = 0; $nextPrune = 0;
 $loadConfig = static function () use ($configDir, &$config) {
-    $pair = zfsas_config_read_pair($configDir, true);
-    if ($pair === null) { return false; }
-    $pair['schedule'] = ZfsasSchedule::autoConfig($pair['auto']);
+    try {
+        $pair=zfsas_config_read_pair($configDir,true);
+    } catch (RuntimeException|JsonException $error) {
+        // Only the settings read is recoverable. Keep journal publication fatal.
+        $pair=null;
+        $reason='Settings require repair. '.$error->getMessage();
+    }
+    if ($pair===null) {
+        $config=['revision'=>'unavailable','auto'=>zfsas_auto_defaults(),'send'=>zfsas_send_defaults(),
+            'timezone'=>ZfsasSchedule::hostTimezone(),'schedule'=>['version'=>1,'kind'=>'disabled'],
+            'autoError'=>$reason ?? 'Configuration is busy. Admission is suspended until the next successful read.'];
+        return false;
+    }
+    try {
+        zfsas_retention_days($pair['auto']);
+        $pair['schedule']=ZfsasSchedule::autoConfig($pair['auto']);
+    }
+    catch (InvalidArgumentException|JsonException $error) {
+        $pair['schedule']=['version'=>1,'kind'=>'disabled'];
+        $pair['autoError']='Auto settings require repair. '.$error->getMessage();
+    }
+    // Invalid tuning blocks new replication work in send_tick and manual
+    // admission. Keep control requests and already-owned work responsive.
+    try { $pair['limits']=zfsas_send_worker_limits($pair['send']); }
+    catch (InvalidArgumentException $error) { $pair['limits']=['send'=>1,'prepare'=>1]; }
     $pair['timezone'] = ZfsasSchedule::hostTimezone();
     $config = $pair; return true;
 };
-if (!$loadConfig()) { throw new RuntimeException('Configuration save is in progress. Retry coordinator startup.'); }
+$loadConfig();
 $submitAuto = static function (string $commandId, bool $manual, ?int $occurrence = null) use ($journal, $configDir, &$config): array {
     if (isset($journal->state['commands'][$commandId])) { return $journal->state['commands'][$commandId]; }
     if (is_file(zfsas_ops_control_path('paused', 'auto'))) { throw new InvalidArgumentException('Auto Snapshot is paused until Resume.'); }
+    if (isset($config['autoError'])) throw new InvalidArgumentException($config['autoError']);
     if (trim($config['auto']['DATASETS'] ?? '') === '') { throw new InvalidArgumentException('No Auto Snapshot datasets are configured.'); }
     foreach ($journal->state['runs'] as $run) {
         if (ZfsasCoordinatorState::terminal($run['state'])) { continue; }
@@ -56,7 +81,8 @@ $submitAuto = static function (string $commandId, bool $manual, ?int $occurrence
                 'autoConfig' => $config['rawAuto'], 'sendConfig' => $config['rawSend'],
                 'prefixHistory' => $config['prefixHistory'], 'scheduleSpec' => $config['schedule']]]]], time());
 };
-$command = static function (array $task) use ($root, $configDir, $journal, $deletion): ?array {
+$command = static function (array $task) use ($root, $configDir, $journal, $deletion, &$config): ?array {
+    if ($config['revision']==='unavailable') return null;
     clearstatcache();
     // A draining policy driver must finish its already-owned child handoff.
     // No unrelated work gains admission through the lifecycle barrier.
@@ -81,7 +107,7 @@ $command = static function (array $task) use ($root, $configDir, $journal, $dele
             return null;
         }
         if (isset($task['items'])) {
-            zfsas_coordinator_project_batch($journal, $task['id']);
+            $deletion->projectBatch($task['id']);
             return [PHP_BINARY, __DIR__ . '/coordinator-batch-worker.php'];
         }
         return ['outcome'=>'validation_failure', 'reason'=>'recovery_required', 'recoveryRequired'=>true,
@@ -90,15 +116,22 @@ $command = static function (array $task) use ($root, $configDir, $journal, $dele
     if ($task['kind'] !== 'auto') { throw new RuntimeException('No execution adapter for task kind.'); }
     // Read both files under the shared nonblocking lock. A settings save must
     // neither launch work with mixed settings nor block cancellation requests.
-    $pair = zfsas_config_read_pair($configDir, true);
+    try { $pair=zfsas_config_read_pair($configDir,true); }
+    catch (RuntimeException|JsonException $error) { return null; }
     if ($pair === null) { return null; }
-    $pair['schedule'] = ZfsasSchedule::autoConfig($pair['auto']);
+    try {
+        zfsas_retention_days($pair['auto']);
+        $pair['schedule']=ZfsasSchedule::autoConfig($pair['auto']);
+    }
+    catch (InvalidArgumentException|JsonException $error) {
+        return ['outcome'=>'validation_failure','message'=>'Auto settings require repair.'];
+    }
     return zfsas_coordinator_auto_command($journal, $task, $pair, $root);
 };
 $outcome = static function ($task, $code) use ($configDir, $journal): array {
     if(str_starts_with($task['parameters']['phase'] ?? '', 'retirement_'))return ['outcome'=>'validation_failure','recoveryRequired'=>true,'message'=>'Retirement work stopped without verified completion. Inspect remaining snapshots again.'];
     if(isset($task['parameters']['autoMutation'])) {return ['outcome'=>'validation_failure','recoveryRequired'=>true,'message'=>'Automatic mutation stopped without a verified result. Review before another run.'];}
-    if(!empty($task['parameters']['individualMutations']) && $code!==0) {
+    if(!empty($task['parameters']['individualMutations'])) {
         $changed=$task['parameters']['revision']!==zfsas_config_revision($configDir);
         return ['outcome'=>'validation_failure','reason'=>$changed?'configuration':'interruption','recoveryRequired'=>!$changed,
             'message'=>$changed?'Settings changed; checking whether unfinished automatic work can be replanned.':'Automatic policy run stopped. Completed mutations are preserved; review the remaining work.'];
@@ -119,14 +152,20 @@ $outcome = static function ($task, $code) use ($configDir, $journal): array {
 };
 $remoteShutdown = new ZfsasRemoteShutdown();
 $executor = new ZfsasCoordinatorExecutor($journal, $root, $runtime, $command, $outcome, [],
-    static function($taskId) use ($journal, $deletion, $configDir) { $journal->resolveReplicationRecovery($journal->state['tasks'][$taskId]['runId']); zfsas_coordinator_project_batch($journal, $taskId); $deletion->changed($taskId); zfsas_coordinator_source_followup($journal,$journal->state['tasks'][$taskId]['runId']); zfsas_coordinator_replan_partial_auto($journal,$journal->state['tasks'][$taskId]['runId'],$configDir); },
+    static function($taskId) use ($journal, $deletion, $configDir) {
+        $runId=$journal->state['tasks'][$taskId]['runId'];
+        $journal->resolveReplicationRecovery($runId);
+        $deletion->changed($taskId);
+        zfsas_coordinator_source_followup($journal,$runId);
+        zfsas_coordinator_replan_partial_auto($journal,$runId,$configDir);
+    },
     [$remoteShutdown,'poll']);
 foreach (array_keys($journal->state['runs']) as $runId) { zfsas_coordinator_source_followup($journal,$runId); }
 // Replay persistent decisions before allowing recovery to admit another attempt.
 foreach ($journal->state['runs'] as $run) {
     if (is_file(zfsas_ops_control_path('cancelled', $run['id'])) && !ZfsasCoordinatorState::terminal($run['state'])) { $executor->cancel($run['id']); }
 }
-$handler = static function (array $request) use ($journal, $executor, $submitAuto, $loadConfig, $deletion, $service, &$config): array {
+$handler = static function (array $request) use ($journal, $executor, $submitAuto, $loadConfig, $deletion, $service, &$config, &$sendCalendars): array {
     $action = $request['action'] ?? '';
     if(str_starts_with($action,'retirement_')){if(!$loadConfig())throw new InvalidArgumentException('Configuration is busy. Retry.');$result=zfsas_retirement_request($journal,$request,$config,$executor);if($action==='retirement_stop')$loadConfig();return $result;}
     if ($action === 'handshake') { return $service; }
@@ -136,89 +175,27 @@ $handler = static function (array $request) use ($journal, $executor, $submitAut
         if(!$loadConfig())throw new InvalidArgumentException('Configuration save is in progress. Retry the same request.');
         return $action==='review_recovery'?zfsas_recovery_begin($journal,$request,$config):zfsas_recovery_execute($journal,(string)($request['reviewId'] ?? ''),$config);
     }
-    if ($action === 'operation_detail') { return zfsas_operation_detail($journal,(string)($request['runId'] ?? ''),(int)($request['offset'] ?? 0),(string)($request['stage'] ?? ''),(int)($request['stageOffset'] ?? 0)); }
+    if ($action === 'operation_detail') {
+        $offset=$request['offset'] ?? 0;
+        if (!is_int($offset) && !is_string($offset)) throw new InvalidArgumentException('Invalid job history cursor.');
+        return zfsas_operation_detail($journal,(string)($request['runId'] ?? ''),$offset,(string)($request['stage'] ?? ''),(int)($request['stageOffset'] ?? 0));
+    }
     if ($action === 'worker_report') {
         $response = $executor->workerReport($request);
-        if (str_starts_with($request['type'] ?? '', 'item_')) { zfsas_coordinator_project_batch($journal, $request['taskId']); }
+        if (($request['type'] ?? '')==='item_chunk') { $deletion->projectBatch($request['taskId']); }
         return $response;
     }
-    if ($action === 'status' || $action === 'watchdog') {
-        $runs = array_values($journal->state['runs']);
-        $reviewFailures = ($request['failureReview'] ?? false) === true;
-        $nextPage = null;
-        if ($reviewFailures) {
-            // A stable cursor also works when older runs are pruned between reads.
-            $before = $request['before'] ?? null;
-            if ($before !== null && (!is_array($before) || !is_int($before[0] ?? null) || !is_string($before[1] ?? null))) {
-                throw new InvalidArgumentException('Invalid failure review cursor.');
-            }
-            $runs = array_filter($runs, static fn($r) =>
-                ($before === null || [$r['createdAt'],$r['id']] < $before)
-                && ($r['state'] === 'failed' || $journal->runRequiresReview($r['id'])));
-            usort($runs, static fn($a,$b) => [$b['createdAt'],$b['id']] <=> [$a['createdAt'],$a['id']]);
-            if (count($runs) > 40) { $nextPage = [$runs[39]['createdAt'],$runs[39]['id']]; }
-            $runs = array_slice($runs, 0, 40);
-        } else {
-            usort($runs, static fn($a, $b) => $b['createdAt'] <=> $a['createdAt']);
-            $runs = array_slice($runs, 0, 120);
-        }
-        foreach ($runs as &$run) {
-            $originParameters=$journal->state['tasks'][$run['id'].':prepare']['parameters'] ?? [];
-            $run['recoveryReview']=($originParameters['phase'] ?? '')==='recovery_scan';
-            $run['scheduleId']=$originParameters['job']['id'] ?? null;
-            $run['canReviewRecovery']=!$run['recoveryReview'] && isset($originParameters['job']) && in_array($run['state'],['failed','canceled'],true);
-            $run['canRetry'] = $run['manual'] && in_array($run['state'],['failed','canceled'],true) && !empty($journal->state['tasks'][$run['id'].':prepare']['parameters']['replication']);
-            $run['nativeReplication']=isset($journal->state['tasks'][$run['id'].':prepare']['parameters']['replication']) || !empty($journal->state['tasks'][$run['id'].':prepare']['parameters']['nativeSchedule']);
-            $run['sourceCleanup']=['deleted'=>0,'skipped'=>0,'protected'=>0,'deferred'=>0,'protectedReasons'=>[],'skippedReasons'=>[]];
-            $run['cleanup'] = ['policy'=>'retention_only','deleted'=>0,'skipped'=>0,'phase'=>'','currentSnapshot'=>null,'requiredBytes'=>null,'availableBytes'=>null,'stopReason'=>''];
-            $run['retirement']=false; $run['kinds'] = []; $run['taskStatus'] = []; $run['blockedReasons'] = []; $run['nextRetry'] = null; $run['recoveryRequired'] = false;
-            foreach ($run['tasks'] as $id) {
-                $task = $journal->state['tasks'][$id];
-                if (!empty($task['supersededBy'])) { continue; }
-                if(str_starts_with($task['parameters']['phase'] ?? '', 'retirement_'))$run['retirement']=true;
-                if (($task['parameters']['phase'] ?? '')==='source_retention_review') { $run['sourceReview']=true; }
-                if (str_starts_with($task['parameters']['phase'] ?? '', 'source_retention_')) {
-                    foreach ($task['sourceResults'] ?? [] as $item) {
-                        $run['sourceCleanup'][$item['state']==='completed'?'deleted':'skipped']++;
-                        if ($item['state']==='skipped') { $run['sourceCleanup']['skippedReasons'][$item['message']]=($run['sourceCleanup']['skippedReasons'][$item['message']] ?? 0)+1; }
-                    }
-                    foreach ($task['result']['summary']['reasons'] ?? [] as $reason=>$count) { $run['sourceCleanup']['protectedReasons'][$reason]=($run['sourceCleanup']['protectedReasons'][$reason] ?? 0)+$count; }
-                    if (!empty($task['result']['referenceSkipped'])) { $run['sourceCleanup']['skippedReasons']['active or recovery reference']=($run['sourceCleanup']['skippedReasons']['active or recovery reference'] ?? 0)+$task['result']['referenceSkipped']; }
-                    $run['sourceCleanup']['skipped']+=(int)($task['result']['referenceSkipped'] ?? 0);
-                    $run['sourceCleanup']['protected']+=(int)($task['result']['summary']['protected'] ?? 0);
-                    $run['sourceCleanup']['deferred']+=(int)($task['result']['skippedDataset'] ?? 0);
-                }
-                if (isset($task['parameters']['cleanupPolicy']['mode'])) { $run['cleanup']['policy']=$task['parameters']['cleanupPolicy']['mode']; }
-                if (isset($task['parameters']['pressure'])) {
-                    if ($task['state']==='complete') { $run['cleanup'][($task['result']['itemState'] ?? '')==='completed'?'deleted':'skipped']++; }
-                    else if (!ZfsasCoordinatorState::terminal($task['state'])) { $run['cleanup']['currentSnapshot']=$task['parameters']['deleteJob']['SNAPSHOT']; $run['cleanup']['phase']='anchor_deletion'; }
-                }
-                if (($task['parameters']['phase'] ?? '')==='replication_space') {
-                    foreach (['requiredBytes','availableBytes'] as $field) { if (isset($task['result'][$field])) { $run['cleanup'][$field]=$task['result'][$field]; } }
-                    if ($task['state']==='failed') { $run['cleanup']['stopReason']=$task['result']['message'] ?? ''; }
-                }
-                $run['kinds'][] = $task['kind'];
-                $run['taskStatus'][] = ['phase'=>$task['parameters']['phase'] ?? $task['kind']] + array_intersect_key($task, array_flip(['id','kind','dataset','state','attemptCount','retryAt','blocked','dependencies','references','progress','progressAt','result']));
-                if ($task['blocked'] !== '') { $run['blockedReasons'][] = $task['blocked']; }
-                if ($task['retryAt'] !== null) { $run['nextRetry'] = min($run['nextRetry'] ?? PHP_INT_MAX, $task['retryAt']); }
-                $run['recoveryRequired'] = $run['recoveryRequired'] || $task['blocked'] === 'recovery_required' || !empty($task['result']['recoveryRequired']);
-            }
-            $run['recoveryRequired']=$journal->runRequiresReview($run['id']);
-            if (isset($run['recoveryResolvedBy'])) { $run['canRetry']=false; }
-            $tasks = array_map(static fn($id)=>$journal->state['tasks'][$id],$run['tasks']);
-            $run['failureResolved'] = zfsas_failure_resolved($run, $tasks);
-            if ($run['failureResolved']) { $run['canRetry'] = $run['canReviewRecovery'] = false; }
-            $run['problem']=zfsas_operation_problem($tasks);
-            $run['kinds'] = array_values(array_unique($run['kinds']));
-            $run['blockedReasons'] = array_values(array_unique($run['blockedReasons']));
-        } unset($run);
-        if ($reviewFailures) {
-            return ['service'=>$service, 'failureRows'=>array_values(array_filter(array_map('zfsas_workspace_operation',$runs))),
-                'nextFailurePage'=>$nextPage];
-        }
-        return ['service'=>$service, 'runs' => $runs, 'sequence' => $journal->state['sequence'],
-            'autoPaused' => is_file(zfsas_ops_control_path('paused', 'auto')),
-            'schedule' => ZfsasSchedule::preview(ZfsasSchedule::autoConfig($config['auto']), time(), ZfsasSchedule::hostTimezone())];
+    if ($action === 'barrier') {
+        if (!is_file('/var/run/zfs-snapsync-coordinator/refresh.json')) throw new InvalidArgumentException('Missing admission barrier.');
+        return ['barrier'=>true,'sequence'=>$journal->state['sequence']];
+    }
+    if ($action === 'watchdog') return $service;
+    if ($action === 'status') {
+        return zfsas_status_page($journal,$request)+['service'=>$service,'sequence'=>$journal->state['sequence'],
+            'configRevision'=>$config['revision'],
+            'scheduleErrors'=>array_slice(($sendCalendars['errors'] ?? [])+(isset($config['autoError'])?['auto'=>$config['autoError']]:[]),0,40,true),
+            'autoPaused'=>is_file(zfsas_ops_control_path('paused','auto')),
+            'schedule'=>ZfsasSchedule::preview($config['schedule'],time(),$config['timezone'])];
     }
     if ($action === 'source_retention_review') {
         if (!$loadConfig() || $config['revision']!==($request['revision'] ?? '')) { throw new InvalidArgumentException('Configuration changed. Reload before reviewing source retention.'); }
@@ -247,12 +224,18 @@ $handler = static function (array $request) use ($journal, $executor, $submitAut
         $command=$request['commandId'] ?? '';
         if (!is_string($command) || !preg_match('/^[A-Za-z0-9_.:-]{1,100}$/D',$command)) { throw new InvalidArgumentException('Stable command ID required.'); }
         $receipts=[];
-        foreach (zfsas_send_parse_jobs($config['send']['SEND_JOBS'] ?? '') as $job) {
-            if (!in_array($job['transport'] ?? 'local',['local','ssh'],true)) { continue; }
-            if (is_file(zfsas_ops_control_path('paused',$job['id']))) { $receipts[$job['id']]=['blocked'=>'paused']; continue; }
-            $receipts[$job['id']]=zfsas_coordinator_submit_schedule($journal,$job,$config,time(),true,$command.':'.$job['id']);
+        $config['policies']=['cleanup'=>zfsas_send_cleanup_policies($config['send']),'source'=>zfsas_source_policies($config['send'])];
+        $jobs=zfsas_send_parse_jobs($config['send']['SEND_JOBS'] ?? '',$errors,$warnings);
+        $invalid=count($errors)+count(array_filter($warnings,static fn($w)=>!str_starts_with($w,'Upgrading')));
+        foreach ($jobs as $job) {
+            $key=$command.':'.$job['id'];
+            if (!isset($journal->state['commands'][$key]) && is_file(zfsas_ops_control_path('paused',$job['id']))) {
+                $receipts[$job['id']]=['blocked'=>'paused']; continue;
+            }
+            try { $receipts[$job['id']]=zfsas_coordinator_submit_schedule($journal,$job,$config,time(),true,$key); }
+            catch (InvalidArgumentException $error) { $receipts[$job['id']]=['blocked'=>'configuration','message'=>$error->getMessage()]; }
         }
-        return ['commandId'=>$command,'runs'=>$receipts];
+        return ['commandId'=>$command,'runs'=>$receipts,'invalidJobs'=>$invalid];
     }
     if ($action === 'scheduled_replication') {
         if (!$loadConfig()) { throw new InvalidArgumentException('Configuration save is in progress.'); }
@@ -294,9 +277,20 @@ $handler = static function (array $request) use ($journal, $executor, $submitAut
         if (!$run) { throw new InvalidArgumentException('Unknown run.'); }
         $pauseAuto = false;
         foreach ($run['tasks'] as $taskId) {
-            $kind = $journal->state['tasks'][$taskId]['kind'];
-            if (!in_array($kind, ['auto', 'batch'], true) && !isset($journal->state['tasks'][$taskId]['parameters']['replication']) && empty($journal->state['tasks'][$taskId]['parameters']['nativeSchedule']) && !str_starts_with($journal->state['tasks'][$taskId]['parameters']['phase'] ?? '', 'source_retention_') && !str_starts_with($journal->state['tasks'][$taskId]['parameters']['phase'] ?? '', 'recovery_') && !str_starts_with($journal->state['tasks'][$taskId]['parameters']['phase'] ?? '', 'retirement_')) { throw new InvalidArgumentException('Cancel this task through its owning run.'); }
-            $pauseAuto = $pauseAuto || ($kind === 'auto' && empty($journal->state['tasks'][$taskId]['parameters']['nativeSchedule']));
+            $task = $journal->state['tasks'][$taskId];
+            $parameters = $task['parameters'];
+            $phase = $parameters['phase'] ?? '';
+            // Individual creations are finalize tasks owned by the Auto driver.
+            // A shared physical cleanup can belong to another run.
+            $parent = $journal->state['tasks'][$parameters['autoMutation']['parentTask'] ?? ''] ?? null;
+            $autoChild = $parent && $parent['kind'] === 'auto' && $parent['runId'] === $runId;
+            if (!in_array($task['kind'], ['auto', 'batch'], true) && !$autoChild
+                && !isset($parameters['replication']) && empty($parameters['nativeSchedule'])
+                && !str_starts_with($phase, 'source_retention_') && !str_starts_with($phase, 'recovery_')
+                && !str_starts_with($phase, 'retirement_')) {
+                throw new InvalidArgumentException('Cancel this task through its owning run.');
+            }
+            $pauseAuto = $pauseAuto || ($task['kind'] === 'auto' && empty($parameters['nativeSchedule']));
         }
         $scheduleId=$pauseAuto ? 'auto' : ($journal->state['tasks'][$runId.':prepare']['parameters']['job']['id'] ?? '');
         // Persist pause first: a crash or failed second publication must never
@@ -315,7 +309,7 @@ $handler = static function (array $request) use ($journal, $executor, $submitAut
         $scheduleId=$request['scheduleId'] ?? 'auto';
         if (!is_string($scheduleId) || ($scheduleId!=='auto' && !preg_match('/^[a-f0-9]{12}$/D',$scheduleId))) { throw new InvalidArgumentException('Invalid schedule identity.'); }
         $error = null;
-        if (!zfsas_ops_resume_schedule($scheduleId, $error)) { throw new RuntimeException($error ?: 'Unable to persist Resume.'); }
+        if (!zfsas_ops_resume_schedule($scheduleId, $error)) { throw new InvalidArgumentException($error ?: 'Unable to persist Resume.'); }
         return ['resumed' => true,'scheduleId'=>$scheduleId];
     }
     throw new InvalidArgumentException('Unknown coordinator action.');
@@ -323,8 +317,9 @@ $handler = static function (array $request) use ($journal, $executor, $submitAut
 $calendar = [];
 $sendCalendars=[];
 $tick = static function (float $now) use ($journal, $executor, $root, $loadConfig, $submitAuto, $deletion, &$config, &$nextConfigCheck, &$nextPrune, &$calendar, &$sendCalendars): float {
-    if ($now >= $nextConfigCheck) { $loadConfig(); $nextConfigCheck = $now + 30; }
-    $executor->setLimits(['send'=>max(1,(int)$config['send']['SEND_MAX_PARALLEL']),'prepare'=>max(1,(int)$config['send']['SEND_PREP_EXTRA_WORKERS'])]);
+    if ($now >= $nextConfigCheck) { $nextConfigCheck = $now + ($loadConfig()?30:2); }
+    $limits=$config['limits'] ?? ['send'=>1,'prepare'=>1];
+    $executor->setLimits(['send'=>$limits['send'],'prepare'=>max(1,$limits['prepare'])]);
     $schedule = $config['schedule']; $zone = $config['timezone']; $wall = time();
     $key = $config['revision'] . $zone->getName();
     if (($calendar['key'] ?? '') !== $key || $wall < ($calendar['lastWall'] ?? 0) || $wall >= ($calendar['next'] ?? PHP_INT_MAX)) {
@@ -337,11 +332,12 @@ $tick = static function (float $now) use ($journal, $executor, $root, $loadConfi
     }
     if ($now >= $nextPrune) { $journal->prune($wall); zfsas_coordinator_prune_artifacts($journal, $root, zfsas_sm_batches_dir(), $wall); $nextPrune = $now + 3600; }
     $next = $calendar['next'];
-    try {
-        $sendNext=zfsas_coordinator_send_tick($journal,$config,$wall,$sendCalendars);
-        if ($sendNext!==null) { $next=min($next ?? PHP_INT_MAX,$sendNext); }
-    } catch (InvalidArgumentException $error) { $sendCalendars['error']=$error->getMessage(); }
-    return min($deletion->tick($now), $executor->tick($now), $nextConfigCheck, $next === null ? $now + 30 : $now + max(.1, $next - $wall));
+    $sendNext=zfsas_coordinator_send_tick($journal,$config,$wall,$sendCalendars);
+    if ($sendNext!==null) $next=min($next ?? PHP_INT_MAX,$sendNext);
+    // Include projection retries requested by this pass, even when the last
+    // worker has stopped and no further requests are expected.
+    $nextWorker=$executor->tick($now);
+    return min($nextWorker, $deletion->tick($now), $nextConfigCheck, $next === null ? $now + 30 : $now + max(.1, $next - $wall));
 };
 $server = new ZfsasCoordinatorSocket($runtime . '/control.sock', $handler, $tick);
 $server->serve();

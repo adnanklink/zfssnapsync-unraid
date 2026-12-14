@@ -1,4 +1,6 @@
 <?php
+require_once __DIR__.'/interruption-identity.php';
+require_once __DIR__.'/private-storage.php';
 require_once __DIR__ . "/coordinator-worker-state.php";
 require_once __DIR__ . "/coordinator-pressure.php";
 require_once __DIR__ . "/coordinator-journal.php";
@@ -21,9 +23,9 @@ final class ZfsasCoordinatorState
         if (!str_starts_with($root, '/tmp/') || is_link($root)) {
             throw new RuntimeException('Coordinator state must use a regular RAM directory under /tmp.');
         }
-        if (!is_dir($root) && !mkdir($root, 0770, true)) { throw new RuntimeException('Cannot create coordinator state.'); }
+        zfsas_private_directory($root);
         $this->root = $root;
-        $this->lock = fopen($root . '/owner.lock', 'c');
+        $this->lock = zfsas_lock_file($root . '/owner.lock');
         if (!$this->lock || !flock($this->lock, LOCK_EX | LOCK_NB)) { throw new RuntimeException('Coordinator already owns this journal.'); }
         $this->loadJournal();
         $this->rebuildIndexes();
@@ -222,7 +224,7 @@ final class ZfsasCoordinatorState
         $task['attempt'] = $token; $task['state'] = 'launching'; $task['blocked'] = '';
         $this->state['attempts'][$token] = ['token' => $token, 'taskId' => $taskId, 'state' => 'launching', 'pid' => null, 'start' => null, 'createdAt' => $now, 'generation' => $generation];
         $this->state['runs'][$task['runId']]['state'] = 'running';
-        $this->commit();
+        $this->publish(['runs'=>[$task['runId']],'tasks'=>[$taskId],'attempts'=>[$token]]);
         return $token;
     }
 
@@ -241,7 +243,8 @@ final class ZfsasCoordinatorState
         $this->state['attempts'][$token]['start'] = $start;
         $this->state['attempts'][$token]['state'] = 'running';
         $this->state['tasks'][$taskId]['state'] = 'running';
-        $this->commit(); return true;
+        $this->publish(['tasks'=>[$taskId],'attempts'=>[$token]]);
+        return true;
     }
 
     public function result(string $taskId, string $token, array $result, float $monotonic, int $now, bool $stopped): bool
@@ -416,47 +419,54 @@ final class ZfsasCoordinatorState
         if (!$run || $run['state'] !== 'complete') { return; }
         $parameters=$this->state['tasks'][$successor.':prepare']['parameters'] ?? [];
         if (($parameters['phase'] ?? '')==='recovery_execute_start') {
-            $review=$this->state['runs'][$parameters['reviewRunId']] ?? null;
-            if (!$review) return;
-            $verified=[];$resumed=[];$changed=false;
-            foreach($review['tasks'] as $id){
-                $r=$this->state['tasks'][$id]['result']['review'] ?? null;
-                if(empty($r['eligible']))continue;
-                $key=$r['source'].'|'.$r['destination'];$verified[$key]=$r;
-                if($r['inspection']['mode']==='resume')$resumed[]=$key;
-            }
-            sort($resumed,SORT_STRING);$resumeDigest=hash('sha256',json_encode($resumed,JSON_THROW_ON_ERROR));
-            foreach($this->state['runs'] as $prior){
-                $origin=$this->state['tasks'][$prior['id'].':prepare']['parameters'] ?? [];
-                if($prior['id']===$successor || !self::terminal($prior['state']) || ($origin['phase'] ?? '')==='recovery_scan'
-                    || ($origin['job']['id'] ?? '')!==($parameters['job']['id'] ?? ''))continue;
-                foreach($prior['tasks'] as $id){
-                    $task=$this->state['tasks'][$id];$p=$task['parameters'];$r=$task['result'] ?? [];
-                    if(isset($task['recoveryResolvedBy']) || (empty($r['recoveryRequired']) && empty($p['inspection']['resumeRequired'])))continue;
-                    $targets=$r['blockedReceivers'] ?? [];
-                    if(isset($r['blockedDigest']) && hash_equals($r['blockedDigest'],$resumeDigest)){
-                        $this->state['tasks'][$id]['recoveryResolvedBy']=$successor;$changed=true;continue;
-                    }
-                    if(!$targets && isset($p['source'],$p['destination']))$targets=[['source'=>$p['source'],'destination'=>$p['destination']]];
-                    if(!$targets && isset($p['replication']))$targets=[['source'=>explode('@',$p['replication']['sourceSnapshot'])[0],'destination'=>$p['replication']['destination']]];
-                    if(!$targets || count($targets)<($r['blockedCount'] ?? 0))continue;
-                    foreach($targets as $target){
-                        $v=$verified[$target['source'].'|'.$target['destination']] ?? null;
-                        if(!$v)continue 2;
-                        foreach(['sourceDatasetGuid','destinationDatasetGuid'] as $field){
-                            $old=$p['inspection'][$field] ?? $r['inspection'][$field] ?? ($field==='sourceDatasetGuid'?($p[$field] ?? null):null);
-                            if($old!==null && $old!==$v['inspection'][$field])continue 3;
-                        }
-                        if(($r['failureCode'] ?? '')!=='interrupted_receive' && empty($r['inspection']['resumeRequired'])){
-                            $expected=$p['replication']['sourceSnapshot'] ?? (isset($p['snapshotName'])?$p['source'].'@'.$p['snapshotName']:'');
-                            if($expected!==$v['snapshot'])continue 2;
-                            if(isset($p['replication']['sourceGuid']) && $p['replication']['sourceGuid']!==$v['request']['sourceGuid'])continue 2;
-                        }
-                    }
-                    $this->state['tasks'][$id]['recoveryResolvedBy']=$successor;$changed=true;
+            $reviewId=$parameters['reviewRunId'] ?? '';
+            $originId=$parameters['originRunId'] ?? '';
+            $prior=$this->state['runs'][$originId] ?? null;
+            $scan=$this->state['tasks'][$reviewId.':prepare']['parameters'] ?? [];
+            $origin=$this->state['tasks'][$originId.':prepare']['parameters'] ?? [];
+            if (!$prior || !self::terminal($prior['state']) || ($scan['originRunId'] ?? '')!==$originId
+                || ($this->state['runs'][$reviewId]['state'] ?? '')!=='complete'
+                || ($origin['job']['id'] ?? null)!==($parameters['job']['id'] ?? '')
+                || ($scan['job'] ?? null)!==$parameters['job']) return;
+            $verified=[];$resumed=[];
+            foreach ($run['tasks'] as $id) {
+                $task=$this->state['tasks'][$id];$p=$task['parameters'];
+                if (($p['phase'] ?? '')!=='replication_verify' || ($p['reviewRunId'] ?? '')!==$reviewId
+                    || $task['state']!=='complete' || ($task['result']['outcome'] ?? '')!=='success') continue;
+                $request=$p['replication'];$inspection=$p['inspection'];
+                $source=explode('@',$request['sourceSnapshot'])[0];
+                $verified[$source.'|'.$request['destination']]=$inspection;
+                if ($inspection['mode']==='resume') {
+                    if (empty($inspection['receiverEndpoint']) || empty($inspection['resumeHash']) || empty($inspection['destinationDatasetGuid'])) return;
+                    $resumed[]=['source'=>$source,'destination'=>$request['destination']]+$inspection;
                 }
             }
-            if($changed)$this->commit();return;
+            $digest=$resumed?zfsas_interruption_digest($resumed):null;
+            $changed=false;
+            foreach ($prior['tasks'] as $id) {
+                $task=$this->state['tasks'][$id];$p=$task['parameters'];$r=$task['result'] ?? [];
+                if (isset($task['recoveryResolvedBy']) || (empty($r['recoveryRequired']) && empty($p['inspection']['resumeRequired']))) continue;
+                if (isset($r['blockedDigest'])) {
+                    if ($digest===null || !hash_equals($r['blockedDigest'],$digest)) continue;
+                } else {
+                    $old=$p['inspection'] ?? $r['inspection'] ?? [];
+                    $source=$p['source'] ?? explode('@',$p['replication']['sourceSnapshot'] ?? '')[0];
+                    $destination=$p['destination'] ?? $p['replication']['destination'] ?? '';
+                    $current=$verified[$source.'|'.$destination] ?? null;
+                    if (!$current) continue;
+                    foreach (['receiverEndpoint','sourceDatasetGuid','destinationDatasetGuid'] as $field) {
+                        if (!isset($old[$field]) || $old[$field]!==($current[$field] ?? null)) continue 2;
+                    }
+                    if (!empty($old['resumeRequired'])) {
+                        if (!isset($old['resumeHash']) || $old['resumeHash']!==($current['resumeHash'] ?? null)) continue;
+                    } elseif (!isset($old['sourceSnapshot'],$old['sourceGuid'])
+                        || $old['sourceSnapshot']!==$current['sourceSnapshot'] || $old['sourceGuid']!==$current['sourceGuid']) continue;
+                }
+                $this->state['tasks'][$id]['recoveryResolvedBy']=$successor;
+                $changed=true;
+            }
+            if ($changed) $this->commit();
+            return;
         }
         $original=$parameters['retryOf'] ?? ''; $prior=$this->state['runs'][$original] ?? null;
         if (!$prior || !self::terminal($prior['state']) || isset($prior['recoveryResolvedBy'])) { return; }
@@ -464,6 +474,10 @@ final class ZfsasCoordinatorState
         foreach (['sourceSnapshot','sourceGuid','destination'] as $field) {
             if (!isset($old[$field]) || $old[$field] !== ($parameters['replication'][$field] ?? null)) { throw new InvalidArgumentException('Recovery successor has a different selection.'); }
         }
+        $priorParameters=$this->state['tasks'][$original.':prepare']['parameters'];
+        if (($old['purpose'] ?? 'backup')!==($parameters['replication']['purpose'] ?? 'backup')
+            || ($old['transport'] ?? 'local')!==($parameters['replication']['transport'] ?? 'local')
+            || ($priorParameters['sourceDatasetGuid'] ?? null)!==($parameters['sourceDatasetGuid'] ?? '')) return;
         $this->state['runs'][$original]['recoveryResolvedBy']=$successor;
         $this->commit();
     }
@@ -506,6 +520,7 @@ final class ZfsasCoordinatorState
             $owner=$this->state['runs'][$consumer['runId']] ?? null;
             if($owner && (!self::terminal($owner['state']) || $this->runRequiresReview($owner['id'])))$neededReviews[$review]=true;
         }
+        $owned=null;
         foreach ($terminal as $id => $run) {
             if ($this->runRequiresReview($id) || !empty($run['sourceCleanupPending'])) { continue; }
             $cleanup=$this->state['runs'][$run['sourceCleanupRunId'] ?? ''] ?? null;
@@ -522,17 +537,19 @@ final class ZfsasCoordinatorState
             }
             if(isset($neededReviews[$id]) || isset($neededCleanupOwners[$id]))continue;
             if (++$count <= 1000 && $run['finishedAt'] >= $now - 30 * 86400) { continue; }
+            if ($owned===null) {
+                $owned=[];
+                foreach (['attempts','plans','references'] as $collection) {
+                    foreach ($this->state[$collection] as $key=>$row) {
+                        if (isset($row['taskId'])) $owned[$row['taskId']][$collection][]=$key;
+                    }
+                }
+            }
             foreach ($run['tasks'] as $task) {
-                foreach ($this->state['attempts'] as $token => $attempt) {
-                    if ($attempt['taskId'] === $task) { unset($this->state['attempts'][$token]); }
+                foreach ($owned[$task] ?? [] as $collection=>$keys) {
+                    foreach ($keys as $key) unset($this->state[$collection][$key]);
                 }
-                foreach ($this->state['plans'] as $key => $plan) {
-                    if (($plan['taskId'] ?? '') === $task) { unset($this->state['plans'][$key]); }
-                }
-                foreach ($this->state['tasks'][$task]['items'] ?? [] as $itemId) { unset($this->state['items'][$itemId]); }
-                foreach ($this->state['references'] as $referenceId => $reference) {
-                    if ($reference['taskId'] === $task) { unset($this->state['references'][$referenceId]); }
-                }
+                foreach ($this->state['tasks'][$task]['items'] ?? [] as $itemId) unset($this->state['items'][$itemId]);
                 unset($this->state['tasks'][$task]);
             }
             // Keep compact command receipts for idempotency for this entire boot.

@@ -42,7 +42,7 @@ $j->cancel($run,105); $j->stopped($token,106,6);
 $batchToken = str_repeat('c',32);
 $spec = ['identity'=>'tank/data@old:123','snapshot'=>$job['SNAPSHOT'],'guid'=>'123','candidate'=>true,'state'=>'queued'];
 $parent = $j->submit('batch-'.$batchToken, ['manual'=>true,'tasks'=>['items'=>['kind'=>'batch',
-    'parameters'=>['batch'=>['token'=>$batchToken,'action'=>'delete','approvedAt'=>107]],'items'=>[$spec]]]],107)['runId'];
+    'parameters'=>['batch'=>['token'=>$batchToken,'action'=>'delete','approvedAt'=>107,'configRevision'=>zfsas_config_revision('/boot/config/plugins/zfs.snapsync')]],'items'=>[$spec]]]],107)['runId'];
 $itemId=$j->state['tasks'][$parent.':items']['items'][0];
 $manual['JOB_ID']='sm-'.$batchToken.'-item';
 $run=$j->submit('approved', ['tasks'=>['delete'=>['kind'=>'delete','parameters'=>[
@@ -54,6 +54,9 @@ $j->refreshDeletionBatch($parent.':items',107);
 $token=$j->claim($id,7,107,$generation);$j->started($id,$token,125,'3');
 $request['taskId']=$id;$request['token']=$token;$request['payload']['jobId']=$manual['JOB_ID'];
 check($j->workerReport($request,$generation,107)['authorized'],'Journal-owned manual approval rejected');
+$j->state['tasks'][$parent.':items']['parameters']['batch']['configRevision']='changed';
+rejects(fn()=>$j->workerReport($request,$generation,108));
+$j->state['tasks'][$parent.':items']['parameters']['batch']['configRevision']=zfsas_config_revision('/boot/config/plugins/zfs.snapsync');
 $j->state['items'][$itemId]['state']='failed';
 rejects(fn()=>$j->workerReport($request,$generation,108));
 $j->state['items'][$itemId]['state']='deleting';

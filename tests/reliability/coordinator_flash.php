@@ -5,7 +5,7 @@ $plugin = realpath(__DIR__ . '/../../source/usr/local/emhttp/plugins/zfs.snapsyn
 require $plugin . '/php/coordinator-socket.php';
 require $plugin . '/php/snapshot-manager-helpers.php';
 @mkdir('/usr/local/sbin', 0755, true);
-file_put_contents('/usr/local/sbin/zfs_snapsync', "#!/bin/bash\nprintf 'run\\n' >> /tmp/flash-auto-runs\n");
+file_put_contents('/usr/local/sbin/zfs_snapsync', "#!/bin/bash\nprintf 'run\\n' >> /tmp/flash-auto-runs\nphp /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php coverage 1 0 1 1 0 0 0 0\n");
 chmod('/usr/local/sbin/zfs_snapsync', 0755);
 $proc = proc_open([PHP_BINARY, $plugin . '/php/coordinator-daemon.php'], [0 => ['file','/dev/null','r'], 1 => ['file','/tmp/flash-coordinator.log','a'], 2 => ['file','/tmp/flash-coordinator.log','a']], $pipes);
 function rpc($request) {

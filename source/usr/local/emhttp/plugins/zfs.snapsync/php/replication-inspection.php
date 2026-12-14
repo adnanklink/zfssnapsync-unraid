@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__.'/operation-diagnostics.php';
 require_once __DIR__.'/endpoint-identity.php';
+require_once __DIR__.'/response-helpers.php';
 final class ZfsasReplicationCommandError extends RuntimeException
 {
     public string $diagnostic;
@@ -23,7 +24,7 @@ final class ZfsasReplicationInspection
         $source = explode('@', $request['sourceSnapshot']);
         if (count($source) !== 2 || !preg_match('/^[A-Za-z0-9_.:+-]+$/D', $source[1])) { throw new InvalidArgumentException('Invalid source snapshot.'); }
         foreach ([$source[0], $request['destination']] as $dataset) {
-            if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:+-]*(?:\/[A-Za-z0-9_.:+-]+)*$/D', $dataset)) { throw new InvalidArgumentException('Invalid dataset.'); }
+            if (!zfsas_is_valid_dataset_name($dataset)) { throw new InvalidArgumentException('Invalid dataset.'); }
         }
         if (($request['transport'] ?? 'local')==='local' && ($source[0] === $request['destination'] || str_starts_with($request['destination'], $source[0] . '/')
             || str_starts_with($source[0], $request['destination'] . '/'))) {
@@ -158,7 +159,7 @@ final class ZfsasReplicationInspection
         if (($request['allowResume'] ?? false) !== true) {
             return ['outcome'=>'validation_failure','recoveryRequired'=>true,
                 'failureCode'=>'interrupted_receive','message'=>'An earlier transfer is unfinished at the destination. Review recovery before sending another snapshot.',
-                'inspection'=>['receiverEndpoint'=>$receiverEndpoint,'sourceDatasetGuid'=>$sourceGuid,'destinationDatasetGuid'=>$destinationGuid,'resumeRequired'=>true]];
+                'inspection'=>['receiverEndpoint'=>$receiverEndpoint,'sourceDatasetGuid'=>$sourceGuid,'destinationDatasetGuid'=>$destinationGuid,'resumeRequired'=>true,'resumeHash'=>hash('sha256',$token)]];
         }
         $metadata = $read(['send','-nvt',$token]); $fields = [];
         foreach (explode("\n",$metadata) as $line) {

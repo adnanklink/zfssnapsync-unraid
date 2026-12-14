@@ -121,7 +121,13 @@ trait ZfsasCoordinatorWorkerState
             $this->publishWorkerPlan($taskId, $payload, $now);
         }
         $attempt['publication'] = ['sequence' => $sequence, 'fingerprint' => $fingerprint, 'response'=>$response];
-        $this->commit();
+        $touched=match($type) {
+            'item_chunk'=>['attempts'=>[$token]],
+            'item_start','item_result'=>['items'=>[$payload['itemId']],'attempts'=>[$token]],
+            'progress','source_item'=>['tasks'=>[$taskId],'attempts'=>[$token]],
+            default=>null,
+        };
+        $this->publish($touched);
         return $response;
     }
 

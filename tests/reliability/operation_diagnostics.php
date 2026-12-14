@@ -33,6 +33,31 @@ check(strlen(zfsas_diagnostic_text(str_repeat('x',10000)))===4096,'Unbounded dia
 for($i=0;$i<350;$i++)$j->state['attempts']['fixture'.$i]=['taskId'=>$r.':bad','state'=>'stopped','createdAt'=>$i,'reportedResult'=>['outcome'=>'validation_failure','message'=>str_repeat('a',4000)]];
 $d=zfsas_operation_detail($j,$r,-1);check(count($d['entries'])<=200&&strlen(json_encode($d))<131072,'History exceeds response bound');
 check($d['previousOffset']!==null,'Large history lost pagination');
+check(zfsas_operation_detail($j,$r,'latest')===$d && zfsas_operation_detail($j,$r,'-1')===$d,
+    'Latest cursor changed over RPC');
+check(zfsas_operation_detail($j,$r,'15')===zfsas_operation_detail($j,$r,15),'Numeric string is not a forward cursor');
+foreach ([-2,'-2','before--1','before-latest','before-','before-123456789','15x'] as $invalid) {
+    try { zfsas_operation_detail($j,$r,$invalid); throw new RuntimeException('Invalid cursor was accepted'); }
+    catch (InvalidArgumentException $expected) {}
+}
+$ordered=[];
+foreach ([-1,0] as $start) {
+    $cursor=$start;
+    $entries=[];
+    do {
+        $d=zfsas_operation_detail($j,$r,$cursor);
+        check(count($d['entries'])>0 && count($d['entries'])<=200 && strlen(json_encode($d))<131072,
+            'Unbounded or empty log page');
+        $entries=$start===-1 ? array_merge($d['entries'],$entries) : array_merge($entries,$d['entries']);
+        check(count($entries)<=$d['total'],'Overlapping log pages');
+        $cursor=$d[$start===-1 ? 'previousOffset' : 'nextOffset'];
+    } while ($cursor!==null);
+    check(count($entries)===354 && count(array_unique(array_column($entries,'attemptId')))===353,
+        'Paging skipped or repeated attempts');
+    if ($start===-1) $ordered=$entries;
+    else check($entries===$ordered,'Older and newer navigation disagree');
+}
+echo "PASS: byte-limited log pages traverse all entries in both directions\n";
 echo "PASS: job-only diagnostics, original attempt retention, failure priority, dependency explanations, redaction and bounded history\n";
 $oldResume = ['kind'=>'prepare','state'=>'failed','parameters'=>['inspection'=>['mode'=>'resume']],
     'result'=>['message'=>'Unable to measure the incremental stream size.']];

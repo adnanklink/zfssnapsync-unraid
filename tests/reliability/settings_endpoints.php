@@ -60,27 +60,56 @@ check(array_key_exists('schedulerApplied', $response), 'Scheduler result is not 
 $response = finish_endpoint(start_endpoint('save-send-settings.php', ['config_revision'=>zfsas_config_revision($dir),
     'new_job_source'=>'tank/data', 'new_job_destination'=>'backup/data', 'new_job_frequency'=>'1d', 'new_job_threshold'=>'1G', 'new_job_time'=>'23:17']));
 check(!empty($response['saved']), 'New calendar send save failed: '.json_encode($response));
-$config=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());
+$config=zfsas_config_read_pair($dir)['send'];
 $id=zfsas_send_job_id('tank/data','backup/data'); $specs=json_decode($config['SEND_SCHEDULE_SPECS'],true);
 check($specs[$id]['kind']==='daily' && $specs[$id]['hour']===23 && $specs[$id]['minute']===17,'Saved calendar controls lost');
 $post=['job_id'=>[$id], 'job_source'=>['tank/data'], 'job_destination'=>['backup/data'], 'job_frequency'=>['1d'], 'job_threshold'=>['2G']];
 $response=finish_endpoint(start_endpoint('save-send-settings.php',$post+['config_revision'=>zfsas_config_revision($dir)]));
 check(!empty($response['saved']),'Unrelated send save failed');
-$config=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());
+$config=zfsas_config_read_pair($dir)['send'];
 check(json_decode($config['SEND_SCHEDULE_SPECS'],true)===$specs,'Unrelated endpoint save shifted time or anchor');
 $before=file_get_contents($dir.'/zfs_send.conf');
 $response=finish_endpoint(start_endpoint('save-send-settings.php',$post+['job_time'=>['25:00'],'config_revision'=>zfsas_config_revision($dir)]));
 check(empty($response['saved']) && file_get_contents($dir.'/zfs_send.conf')===$before,'Invalid calendar time changed config');
 $response=finish_endpoint(start_endpoint('save-send-settings.php',$post+['job_cleanup_policy'=>['older_anchors'],'config_revision'=>zfsas_config_revision($dir)]));
 check(!empty($response['saved']),'Explicit anchor policy save failed');
-$config=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());
+$config=zfsas_config_read_pair($dir)['send'];
 check(zfsas_send_cleanup_mode($config,['id'=>$id,'transport'=>'local'])==='older_anchors','Saved anchor authorization lost');
 $response=finish_endpoint(start_endpoint('save-send-settings.php',$post+['config_revision'=>zfsas_config_revision($dir)]));
 check(!empty($response['saved']),'Unrelated policy save failed');
-$config=zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults());
+$config=zfsas_config_read_pair($dir)['send'];
 check(zfsas_send_cleanup_mode($config,['id'=>$id,'transport'=>'local'])==='older_anchors','Unrelated save changed authorization');
 $before=file_get_contents($dir.'/zfs_send.conf');
 $response=finish_endpoint(start_endpoint('save-send-settings.php',$post+['job_cleanup_policy'=>['unsafe'],'config_revision'=>zfsas_config_revision($dir)]));
 check(empty($response['saved']) && file_get_contents($dir.'/zfs_send.conf')===$before,'Invalid cleanup mode wrote configuration');
+file_put_contents($dir.'/zfs_send.conf',"SEND_JOBS=\"aaaaaaaaaaaa|pool/source|tank/data|1d|0G|1|ssh\"\n");
+$revision=zfsas_config_revision($dir);
+$selection=['version'=>1,'revision'=>$revision,'count'=>2,'rows'=>[['tank/data','1G'],['tank/data/child','2G']]];
+$payload=['config_revision'=>$revision,'dataset_selection'=>json_encode($selection)];
+$overflow=$selection;
+$overflow['rows'][0][1]='16777216T';
+$rejected=finish_endpoint(start_endpoint('save-settings.php',['config_revision'=>$revision,'dataset_selection'=>json_encode($overflow)]));
+check(!$rejected['saved'] && $revision===zfsas_config_revision($dir),'Overflowing target was saved');
+$rejected=finish_endpoint(start_endpoint('save-send-settings.php',['config_revision'=>$revision,
+    'new_job_source'=>'pool/new','new_job_destination'=>'backup/new','new_job_frequency'=>'1d','new_job_threshold'=>'16777216T']));
+check(!$rejected['saved'] && str_contains(implode(' ',$rejected['errors']),'free-space') && $revision===zfsas_config_revision($dir),
+    'Replication accepted a target its execution worker cannot use');
+$bad=finish_endpoint(start_endpoint('save-settings.php',array_replace($payload,['dataset_selection'=>json_encode(array_replace($selection,['count'=>3]))])));
+check(!$bad['saved'] && $revision===zfsas_config_revision($dir),'Truncated Auto request changed settings');
+$good=finish_endpoint(start_endpoint('save-settings.php',$payload));
+check($good['saved'] && zfsas_config_read_pair($dir)['auto']['DATASETS']==='tank/data:1G,tank/data/child:2G','Remote receiver silently removed local protection');
+$revision=zfsas_config_revision($dir);
+$conflict=finish_endpoint(start_endpoint('save-send-settings.php',['config_revision'=>$revision,
+    'new_job_source'=>'pool/source','new_job_destination'=>'tank/data','new_job_frequency'=>'1d','new_job_threshold'=>'0G']));
+check(!$conflict['saved'] && str_contains(implode(' ',$conflict['errors']),'Automatic snapshots')
+    && $revision===zfsas_config_revision($dir),'New local receiver displaced selected Auto datasets');
+file_put_contents($dir.'/zfs_send.conf',"SEND_JOBS=\"aaaaaaaaaaaa|pool/source|tank/data|1d|0G|1|local\"\n");
+$selection['revision']=$revision=zfsas_config_revision($dir);
+$blocked=finish_endpoint(start_endpoint('save-settings.php',['config_revision'=>$revision,'dataset_selection'=>json_encode($selection)]));
+check(!$blocked['saved'] && $revision===zfsas_config_revision($dir),'Auto save ignored local receiver conflict');
+$revision=zfsas_config_revision($dir);
+$selection=['version'=>1,'revision'=>$revision,'count'=>0,'rows'=>[]];
+$empty=finish_endpoint(start_endpoint('save-settings.php',['config_revision'=>$revision,'schedule_mode'=>'disabled','dataset_selection'=>json_encode($selection)]));
+check($empty['saved'] && zfsas_config_read_pair($dir)['auto']['DATASETS']==='','Explicit disable and deselect failed');
 unlink($runner);
 echo "PASS: real save endpoints, all prefix overlap directions, safe stems, stale/concurrent saves, conflict repair, prefix history\n";

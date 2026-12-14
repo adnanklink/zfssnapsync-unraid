@@ -10,11 +10,6 @@ function zfsas_sm_trim($value)
     return trim((string) $value);
 }
 
-function zfsas_sm_h($value)
-{
-    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
-}
-
 function zfsas_sm_is_valid_dataset_name($dataset)
 {
     return zfsas_is_valid_dataset_name($dataset);
@@ -22,7 +17,7 @@ function zfsas_sm_is_valid_dataset_name($dataset)
 
 function zfsas_sm_is_valid_snapshot_name($snapshotName)
 {
-    return preg_match('/^[A-Za-z0-9._:+\-]+$/', (string) $snapshotName) === 1;
+    return preg_match('/^[A-Za-z0-9._:+\-]+$/D', (string) $snapshotName) === 1;
 }
 
 function zfsas_sm_dataset_key($dataset)
@@ -60,26 +55,6 @@ function zfsas_sm_dataset_queue_dir($dataset)
     return zfsas_sm_queue_root_dir() . '/' . zfsas_sm_dataset_key($dataset);
 }
 
-function zfsas_sm_action_label($action)
-{
-    switch ((string) $action) {
-        case 'take_snapshot':
-            return 'Take Snapshot';
-        case 'delete':
-            return 'Delete Snapshot';
-        case 'hold':
-            return 'Add plugin hold';
-        case 'release':
-            return 'Release plugin hold';
-        case 'rollback':
-            return 'Rollback Snapshot';
-        case 'send':
-            return 'Send Snapshot';
-        default:
-            return ucfirst(str_replace('_', ' ', (string) $action));
-    }
-}
-
 function zfsas_sm_dataset_status_file($dataset)
 {
     return zfsas_sm_status_root_dir() . '/' . zfsas_sm_dataset_key($dataset) . '.json';
@@ -90,68 +65,12 @@ function zfsas_sm_dataset_runtime_lock_dir($dataset)
     return zfsas_sm_runtime_dir() . '/locks/' . zfsas_sm_dataset_key($dataset) . '.lockdir';
 }
 
-function zfsas_sm_apply_owner($path)
-{
-    @chown($path, 'nobody');
-    @chgrp($path, 'users');
-}
-
 function zfsas_sm_ensure_dir($path)
 {
-    if (!is_dir($path)) {
-        @mkdir($path, 0775, true);
-    }
-    @chmod($path, 0775);
-    zfsas_sm_apply_owner($path);
-    return is_dir($path);
-}
-
-function zfsas_sm_ensure_storage_dirs()
-{
-    return zfsas_sm_ensure_dir(zfsas_sm_root_dir())
-        && zfsas_sm_ensure_dir(zfsas_sm_queue_root_dir())
-        && zfsas_sm_ensure_dir(zfsas_sm_status_root_dir());
-}
-
-function zfsas_sm_read_send_snapshot_prefix_base()
-{
-    $configPath = zfsas_sm_plugin_config_dir() . '/zfs_send.conf';
-    $default = 'snapsync-send-';
-
-    if (!is_file($configPath)) {
-        return $default;
-    }
-
-    $lines = @file($configPath, FILE_IGNORE_NEW_LINES);
-    if (!is_array($lines)) {
-        return $default;
-    }
-
-    foreach ($lines as $line) {
-        if (!preg_match('/^\s*SEND_SNAPSHOT_PREFIX\s*=\s*(.*)$/', (string) $line, $match)) {
-            continue;
-        }
-
-        $raw = trim((string) $match[1]);
-        if ($raw === '') {
-            return $default;
-        }
-
-        if (($raw[0] ?? '') === '"' && substr($raw, -1) === '"' && strlen($raw) >= 2) {
-            $raw = substr($raw, 1, -1);
-            $raw = str_replace(['\\"', '\\\\'], ['"', '\\'], $raw);
-        }
-
-        return ($raw !== '') ? $raw : $default;
-    }
-
-    return $default;
-}
-
-function zfsas_sm_is_send_protected_snapshot($snapshotBasename)
-{
-    $prefix = zfsas_sm_read_send_snapshot_prefix_base();
-    return ($prefix !== '' && strpos((string) $snapshotBasename, $prefix) === 0);
+    require_once __DIR__.'/private-storage.php';
+    if ($path === zfsas_sm_batches_dir()) zfsas_private_directory(dirname($path));
+    zfsas_private_directory($path);
+    return true;
 }
 
 function zfsas_sm_read_json_file($path)
@@ -183,13 +102,11 @@ function zfsas_sm_write_json_file($path, $payload)
 
     $tmp = tempnam($dir, ".publish-");
     $written = $tmp === false ? false : @file_put_contents($tmp, $encoded . "\n");
-    if ($written === false || !@rename($tmp, $path)) {
+    if ($written !== strlen($encoded) + 1 || !@rename($tmp, $path)) {
         if ($tmp) { @unlink($tmp); }
         return false;
     }
 
-    @chmod($path, 0640);
-    zfsas_sm_apply_owner($path);
     return true;
 }
 
@@ -356,63 +273,4 @@ function zfsas_sm_dataset_summary_rows(&$error = null)
     }
 
     return $rows;
-}
-
-function zfsas_sm_snapshot_hold_tags($snapshot)
-{
-    $tags = [];
-    $command = 'zfs holds -H ' . escapeshellarg($snapshot);
-    $lines = zfsas_sm_exec_lines($command, $exitCode);
-    if ($exitCode !== 0) {
-        return $tags;
-    }
-
-    foreach ($lines as $line) {
-        $parts = preg_split('/\s+/', trim((string) $line));
-        if (!is_array($parts) || count($parts) < 2) {
-            continue;
-        }
-        $tag = (string) $parts[1];
-        if ($tag !== '') {
-            $tags[] = $tag;
-        }
-    }
-
-    return array_values(array_unique($tags));
-}
-
-function zfsas_sm_actionable_snapshot_rows($action, array $rows, &$skippedCount = 0)
-{
-    $filtered = array_values(array_filter($rows, function ($row) use ($action) {
-        return is_array($row) && zfsas_sm_exclusion($action, $row) === '';
-    }));
-    $skippedCount = count($rows) - count($filtered);
-    return $filtered;
-}
-
-function zfsas_sm_start_worker($dataset, &$error = null)
-{
-    $error = null;
-    $script = '/usr/local/sbin/zfs_snapsync_snapshot_manager_worker';
-    $log = '/var/log/zfs_snapsync_snapshot_manager.log';
-
-    if (!is_file($script) || !is_executable($script)) {
-        $error = 'Snapshot manager worker is missing or not executable.';
-        return false;
-    }
-
-    $command = 'nohup ' . escapeshellarg($script)
-        . ' --dataset ' . escapeshellarg($dataset)
-        . ' >> ' . escapeshellarg($log)
-        . ' 2>&1 < /dev/null & echo $!';
-
-    $output = [];
-    $exitCode = 0;
-    @exec($command, $output, $exitCode);
-    if ($exitCode !== 0) {
-        $error = 'Unable to start the snapshot manager worker.';
-        return false;
-    }
-
-    return true;
 }

@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+source "$(dirname "$0")/assertions.sh"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$root/source/usr/local/emhttp/plugins/zfs.snapsync/scripts/ops-queue-lib.sh"
 fixture="$(mktemp -d)"; trap 'rm -rf "$fixture"' EXIT
@@ -24,11 +25,10 @@ snapshot_exists() { [[ -f "$fixture/created" ]]; }
 persist_job() { declare -p job > "$fixture/record"; }
 zfs() {
   # The actual create must observe a published intent containing the whole tree.
-  [[ -s "$fixture/record" ]] && grep -q SNAPSHOT_INTENT_HASH "$fixture/record"
-  [[ "$1" == snapshot && $# == 3 && "$2" == tank/data@* && "$3" == tank/data/child@* ]]
+  [[ -s "$fixture/record" ]] && grep -q SNAPSHOT_INTENT_HASH "$fixture/record" || exit 91
+  [[ "$1" == snapshot && $# == 3 && "$2" == tank/data@* && "$3" == tank/data/child@* ]] || exit 92
   printf '%s\n' "$@" > "$fixture/command"
   touch "$fixture/created"
-  [[ "${crash:-0}" != 1 ]] || exit 42
 }
 reset_job() {
   job=([JOB_ID]=intent-run [JOB_TYPE]=send [JOB_MODE]=scheduled [SOURCE_ROOT]=tank/data
@@ -38,19 +38,24 @@ declare -A job=()
 # No mutation is authorized if publication fails, even when errexit is suppressed.
 reset_job
 persist_job() { return 1; }
-! prepare_scheduled_job_snapshot
+expect_rejection prepare_scheduled_job_snapshot
 [[ ! -f "$fixture/created" ]]
 persist_job() { declare -p job > "$fixture/record"; }
 reset_job
-# Crash after the ZFS side effect but before any GUID result is published.
-crash=1
-(prepare_scheduled_job_snapshot) && exit 1
+# Interrupt the worker itself after creation. Exiting inside zfs() would
+# only stop the command substitution and trigger normal error handling.
+status=0
+(
+  freeze_current_send_manifest() { exit 42; }
+  prepare_scheduled_job_snapshot
+) || status=$?
+[[ "$status" == 42 ]]
 [[ -f "$fixture/created" ]]
 source "$fixture/record"
 [[ -z "${job[SOURCE_SNAPSHOT]:-}" && -n "${job[SNAPSHOT_INTENT_HASH]}" && "${job[RECOVERY_REQUIRED]}" == 1 ]]
 cp "$fixture/command" "$fixture/first-command"
-crash=0; failure=''
-! prepare_scheduled_job_snapshot
+failure=''
+expect_rejection prepare_scheduled_job_snapshot
 [[ "$failure" == *'interrupted before GUID evidence'* && "${job[RECOVERY_REQUIRED]}" == 1 ]]
 cmp "$fixture/command" "$fixture/first-command"
 # Failed ambiguous intent keeps exact selected snapshots protected for review.
@@ -59,14 +64,14 @@ ops_apply_owner() { :; }
 job[STATE]=failed
 job_write "$OPS_JOBS_DIR/intent.job" job
 snapshot_delete_conflicts_with_send_jobs "${job[MEMBER_1_SNAPSHOT]}"
-! snapshot_delete_conflicts_with_send_jobs tank/data/child@unrelated
+expect_rejection snapshot_delete_conflicts_with_send_jobs tank/data/child@unrelated
 rm "$OPS_JOBS_DIR/intent.job"
-! snapshot_delete_conflicts_with_send_jobs "${job[MEMBER_1_SNAPSHOT]}"
+expect_rejection snapshot_delete_conflicts_with_send_jobs "${job[MEMBER_1_SNAPSHOT]}"
 
 # Changed dataset identity fails without a second mutation.
 rm "$fixture/created"
 dataset_guid=999; failure=''
-! prepare_scheduled_job_snapshot
+expect_rejection prepare_scheduled_job_snapshot
 [[ "$failure" == *'identity changed'* && ! -f "$fixture/created" ]]
 # Successful creation freezes both snapshot and dataset GUIDs before fan-out.
 dataset_guid=10

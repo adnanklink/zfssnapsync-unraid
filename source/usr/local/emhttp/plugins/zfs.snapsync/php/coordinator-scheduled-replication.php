@@ -51,6 +51,8 @@ function zfsas_coordinator_submit_schedule(ZfsasCoordinatorState $journal, array
     if (zfsas_snapshot_prefixes_conflict($config['auto']['PREFIX'] ?? 'snapsync-auto-', $config['send']['SEND_SNAPSHOT_PREFIX'])) {
         throw new InvalidArgumentException('Snapshot prefixes conflict; correct the configuration before replication.');
     }
+    zfsas_send_worker_limits($config['send']);
+    $days=zfsas_retention_days($config['send'],true,true);
     $prefix=$config['send']['SEND_SNAPSHOT_PREFIX'];
     $name=$prefix.$job['id'].'-'.$occurrence;
     if ($manual && $command!==null && str_starts_with($command,'manual-send-')) { $name.='-'.substr(hash('sha256',$command),0,12); }
@@ -60,9 +62,7 @@ function zfsas_coordinator_submit_schedule(ZfsasCoordinatorState $journal, array
     return $journal->submit($command,['receiptData'=>['scheduleId'=>$job['id']],'coordinationKey'=>$job['id'],'manual'=>$manual,'schedule'=>$manual?'':$job['id'],'occurrence'=>$occurrence,
         'revision'=>$config['revision'],'tasks'=>['prepare'=>['kind'=>'prepare','dataset'=>$job['source'],'parameters'=>[
             'phase'=>'replication_schedule','nativeSchedule'=>true,'nativePlan'=>true,'allowDynamicPlan'=>true,
-            'cleanupPolicy'=>['mode'=>zfsas_send_cleanup_mode($config['send'],$job),'freeSpaceFloor'=>$job['threshold'],'scheduleId'=>$job['id'],'prefix'=>$prefix,'sendConfigHash'=>hash('sha256',$config['rawSend']),
-                'keepAll'=>(int)$config['send']['SEND_KEEP_ALL_FOR_DAYS'],'keepDaily'=>(int)$config['send']['SEND_KEEP_DAILY_UNTIL_DAYS'],
-                'keepWeekly'=>(int)$config['send']['SEND_KEEP_WEEKLY_UNTIL_DAYS']],
-            'sourcePolicy'=>zfsas_source_policy($config['send'],$job),'job'=>$job,'revision'=>$config['revision'],'snapshotName'=>$name,'occurrence'=>$occurrence,'receiverConfig'=>$receiverConfig,
+            'cleanupPolicy'=>['mode'=>zfsas_send_cleanup_mode($config['send'],$job,$config['policies']['cleanup'] ?? null),'freeSpaceFloor'=>$job['threshold'],'scheduleId'=>$job['id'],'prefix'=>$prefix,'sendConfigHash'=>hash('sha256',$config['rawSend'])]+$days,
+            'sourcePolicy'=>zfsas_source_policy($config['send'],$job,$config['policies']['source'] ?? null),'job'=>$job,'revision'=>$config['revision'],'snapshotName'=>$name,'occurrence'=>$occurrence,'receiverConfig'=>$receiverConfig,
             'rateLimit'=>$config['send']['SEND_RATE_LIMIT']]]]],time());
 }

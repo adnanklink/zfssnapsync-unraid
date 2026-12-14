@@ -21,7 +21,7 @@ try {
     $review=is_link($path)?null:json_decode((string)@file_get_contents($path),true);
     if (!$review) {
         // Status reads never start the coordinator or recreate review authority.
-        $response=zfsas_coordinator_request(['action'=>'status']);
+        $response=zfsas_coordinator_request(['action'=>'status','runId'=>(string)($_GET['run_id'] ?? '')]);
         foreach ($response['result']['runs'] ?? [] as $run) {
             if ($run['id']===($_GET['run_id'] ?? '') && in_array($run['state'],['failed','canceled'],true)) { throw new RuntimeException('Source review stopped. Start a fresh review.'); }
         }

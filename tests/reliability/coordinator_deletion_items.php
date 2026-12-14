@@ -5,6 +5,7 @@ require $plugin . 'snapshot-manager-helpers.php';
 require $plugin . 'coordinator-state.php';
 require $plugin . 'coordinator-batch.php';
 require $plugin . 'coordinator-deletion.php';
+require __DIR__ . '/deletion_inbox_fixture.php';
 function check($ok, $message) { if (!$ok) { throw new RuntimeException($message); } }
 $root = '/tmp/deletion-items-' . bin2hex(random_bytes(6));
 $journal = new ZfsasCoordinatorState($root);
@@ -45,7 +46,7 @@ $deletion->projectBatch($parent);
 $firstChild = current(array_filter($journal->state['tasks'], fn($task) => $task['kind'] === 'delete'));
 $unapproved = $firstChild['parameters']['deleteJob'];
 $unapproved['JOB_ID'] .= '-extra';
-zfsas_ops_append_delete_queue_inbox(zfsas_ops_delete_queue_command_line($unapproved));
+submitLegacyDeletion(zfsas_ops_delete_queue_command_line($unapproved));
 $deletion->tick(hrtime(true)/1e9);
 check(count($journal->state['runs']) === 52 && is_file($root . '/deletion-review-required.log'), 'Inbox bypassed item authority');
 // Compatibility result files cannot complete a still-active journal item.

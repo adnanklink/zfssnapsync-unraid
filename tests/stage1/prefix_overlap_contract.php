@@ -45,7 +45,7 @@ $post = [
 
 file_put_contents($tempDir . '/zfs_snapsync.conf', 'PREFIX="snapsync-"' . PHP_EOL);
 $post['config_revision'] = zfsas_config_revision($tempDir);
-$result = zfsas_send_handle_save_request($post, $tempDir, $configFile, $syncScript, $config, '/Settings/ZFSSnapSyncSend', 'snapsync-');
+$result = zfsas_send_handle_save_request($post, $tempDir, $syncScript, '/Settings/ZFSSnapSyncSend');
 assert_false($result['saved'], 'send settings save should be refused when send prefix overlaps current auto prefix');
 assert_true(!file_exists($configFile), 'refused send settings save must not write zfs_send.conf');
 assert_contains('Auto-snapshot prefix', implode("\n", $result['errors']), 'send settings save error should be visible and specific');

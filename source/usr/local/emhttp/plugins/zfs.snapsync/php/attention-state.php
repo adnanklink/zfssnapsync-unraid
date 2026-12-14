@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/private-storage.php';
 /** Display acknowledgements only. Never alter worker, recovery or reference state. */
 function zfsas_attention_token(array $operation): string
 {
@@ -38,11 +39,9 @@ function zfsas_attention_save(string $token,bool $dismiss,?string $root=null): v
     if (!preg_match('/^[a-f0-9]{64}$/D',$token)) { throw new InvalidArgumentException('Invalid attention identity.'); }
     $root ??= '/tmp/zfs-snapsync-attention';
     if (!str_starts_with($root,'/tmp/') || is_link($root)) { throw new RuntimeException('Attention state must remain in RAM.'); }
-    if (!is_dir($root) && !mkdir($root,0770,true)) { throw new RuntimeException('Cannot create attention storage.'); }
-    @chmod($root,0770);@chown($root,'nobody');@chgrp($root,'users');
+    zfsas_private_directory($root);
     $lock=fopen($root.'/owner.lock','c');
     if (!$lock) { throw new RuntimeException('Cannot lock attention storage.'); }
-    @chmod($root.'/owner.lock',0660);@chown($root.'/owner.lock','nobody');@chgrp($root.'/owner.lock','users');
     try {
         if (!flock($lock,LOCK_EX)) { throw new RuntimeException('Cannot lock attention storage.'); }
         $records=zfsas_attention_read($root);
@@ -53,7 +52,6 @@ function zfsas_attention_save(string $token,bool $dismiss,?string $root=null): v
         $tmp=tempnam($root,'.attention-');
         if (!$tmp) { throw new RuntimeException('Cannot stage attention acknowledgement.'); }
         try {
-            @chmod($tmp,0660);@chown($tmp,'nobody');@chgrp($tmp,'users');
             $text=json_encode((object)$records,JSON_THROW_ON_ERROR);
             if (file_put_contents($tmp,$text)!==strlen($text) || !rename($tmp,$root.'/dismissed.json')) { throw new RuntimeException('Cannot save attention acknowledgement.'); }
         } finally { if (is_file($tmp)) { unlink($tmp); } }

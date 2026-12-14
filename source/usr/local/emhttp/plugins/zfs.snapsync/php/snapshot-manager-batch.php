@@ -19,16 +19,16 @@ try {
     if ($action === 'cleanup') {
         $mode = $request['mode'] ?? '';
         if (!in_array($mode, ['zero_change', 'retention'], true)) { throw new RuntimeException('Invalid cleanup mode.'); }
-        $dir = zfsas_sm_plugin_config_dir();
-        $config = zfsas_send_parse_config_file($dir . '/zfs_snapsync.conf', zfsas_auto_defaults());
-        $send = zfsas_send_parse_config_file($dir . '/zfs_send.conf', zfsas_send_defaults());
+        $pair = zfsas_config_read_pair(zfsas_sm_plugin_config_dir());
+        $config = $pair['auto'];
+        $send = $pair['send'];
         if (zfsas_snapshot_prefixes_conflict($config['PREFIX'], $send['SEND_SNAPSHOT_PREFIX'])) { throw new RuntimeException('Resolve the prefix conflict before cleanup.'); }
-        $managedDatasets = [];
-        foreach (explode(',', $config['DATASETS']) as $pair) { $managedDatasets[] = preg_replace('/:[^:]*$/', '', $pair); }
-        if ($mode === 'retention' && !in_array($dataset, $managedDatasets, true)) { throw new RuntimeException('Retention cleanup requires a configured Auto Snapshot dataset.'); }
-        $rows = zfsas_sm_dataset_snapshots($dataset, $error, true);
+        if ($mode === 'retention' && !in_array($dataset, zfsas_auto_dataset_names($config), true)) {
+            throw new RuntimeException('Retention cleanup requires a configured Auto Snapshot dataset.');
+        }
+        $rows = zfsas_sm_dataset_snapshots($dataset, $error, true, $pair);
         if ($error) { throw new RuntimeException($error); }
-        $batch = zfsas_sm_new_batch($dataset, 'delete');
+        $batch = zfsas_sm_new_batch($dataset, 'delete', $pair['revision']);
         $batch['cleanupMode'] = $mode;
         $batch['managedOnly'] = $mode === 'retention' || ($request['managed_only'] ?? '1') !== '0';
         $batch['items'] = zfsas_sm_cleanup_plan($rows, $mode, $config, time(), $batch['managedOnly']);
@@ -72,7 +72,9 @@ try {
             if (count($map) > 50000) { throw new RuntimeException('Selection exceeds the per-dataset batch limit.'); }
             $batch['items'] = array_values($map);
             if (($request['seal'] ?? '') === '1') {
-                $rows = zfsas_sm_dataset_snapshots($dataset, $error, true);
+                $pair = zfsas_config_read_pair(zfsas_sm_plugin_config_dir());
+                if ($batch['configRevision'] !== $pair['revision']) throw new RuntimeException('Settings changed. Capture the selection again.');
+                $rows = zfsas_sm_dataset_snapshots($dataset, $error, true, $pair);
                 if ($error) { throw new RuntimeException($error); }
                 zfsas_sm_batch_review($batch, $rows);
             }
@@ -87,14 +89,26 @@ try {
             $receipt = zfsas_sm_start_batch_worker($dataset, $token);
             $batch['runId'] = $receipt['runId'];
         } elseif ($action === 'retry') {
-            $rows = zfsas_sm_dataset_snapshots($dataset, $error, true);
+            $pair = zfsas_config_read_pair(zfsas_sm_plugin_config_dir());
+            if (isset($batch['cleanupMode']) && $batch['configRevision'] !== $pair['revision']) {
+                throw new RuntimeException('Cleanup settings changed. Preview cleanup again.');
+            }
+            $rows = zfsas_sm_dataset_snapshots($dataset, $error, true, $pair);
             if ($error) { throw new RuntimeException($error); }
-            $retry = zfsas_sm_new_batch($dataset, $batch['action']);
+            $retry = zfsas_sm_new_batch($dataset, $batch['action'], $pair['revision']);
             $retry['items'] = array_values(array_filter($batch['items'], function ($item) { return $item['state'] === 'failed'; }));
+            if (!$retry['items']) { throw new RuntimeException('This batch has no failed items to review.'); }
             foreach ($retry['items'] as &$item) { unset($item['deleteJobId'], $item['error'], $item['recoveryRequired'], $item['executionStartedAt'], $item['executionFinishedAt']); } unset($item);
             foreach (['cleanupMode', 'managedOnly'] as $key) { if (isset($batch[$key])) { $retry[$key] = $batch[$key]; } }
-            zfsas_sm_batch_review($retry, $rows);
-            zfsas_sm_batch_store($retry); $batch = $retry;
+            if (isset($retry['cleanupMode'])) {
+                $plan=zfsas_sm_cleanup_plan($rows,$retry['cleanupMode'],$pair['auto'],time(),$retry['managedOnly']);
+                $failed=array_column($retry['items'],null,'identity');
+                $retry['items']=array_values(array_intersect_key(array_column($plan,null,'identity'),$failed));
+                $retry['state']='review';
+            } else {
+                zfsas_sm_batch_review($retry, $rows);
+            }
+            $batch = $retry;
         } elseif ($action !== 'status') { throw new RuntimeException('Unknown batch action.'); }
         zfsas_sm_batch_store($batch);
         $payload = zfsas_sm_batch_payload($batch, $request['page'] ?? 1);

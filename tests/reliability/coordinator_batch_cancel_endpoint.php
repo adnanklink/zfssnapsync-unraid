@@ -47,9 +47,15 @@ try {
     check(is_file($decision), 'Acknowledged cancellation without persistent decision');
     check(!is_file(zfsas_ops_control_path('paused', 'auto')), 'Manual batch cancellation paused Auto Snapshot');
     waitFor(static function() { $s = ZfsasCoordinatorState::readCommitted('/tmp/zfs-snapsync-coordinator'); return !array_filter($s['runs'], fn($run) => $run['state'] !== 'canceled'); });
+    // A direct journal reader can see the final commit while its callback
+    // is still projecting the manifest. Verify the public state after that
+    // event-loop turn, before issuing a second cancel or restarting.
+    $public = zfsas_coordinator_request(['action'=>'status','runId'=>$runId]);
+    check($public['ok'] && ($public['result']['runs'][0]['state'] ?? '')==='canceled','Public status disagrees with committed cancellation');
     $manifest = zfsas_sm_read_json_file(zfsas_sm_batch_path($batch['token']));
     check($manifest['state'] === 'canceled' && count($manifest['items']) === 51, 'Canceled batch projection lost membership');
     check(!array_filter($manifest['items'], fn($item) => in_array($item['state'], ['queued','running','deleting'], true)), 'Canceled selections still appear active');
+    check(array_column($manifest['items'],'identity')===array_column($batch['items'],'identity'), 'Canceled selection changed identity or order');
     $before = file_get_contents($decision); $mtime = filemtime($decision);
     $again = zfsas_coordinator_request(['action'=>'cancel', 'runId'=>$runId]);
     clearstatcache(true, $decision);

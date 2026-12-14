@@ -70,15 +70,6 @@
     // Bound browsing height while retaining every row and the original actions.
     manager.querySelector('.table-wrap').classList.add('ui-snapshot-table');
   }
-  if($('migrate_dataset')) {
-    const container=root.querySelector('.zfsas-dm-page'), cards=[...container.querySelectorAll('.zfsas-dm-card')];
-    container.before($('migrate_feedback'));
-    const steps=document.createElement('ol');steps.className='ui-stepper';steps.innerHTML='<li>Select data</li><li>Review</li><li>Run</li>';container.prepend(steps);
-    const footer=document.createElement('div');footer.className='ui-form-footer';const back=button('Back to selection',()=>show(0));footer.append(back);container.append(footer);
-    function show(step){cards.forEach((card,i)=>card.hidden=step===0?i!==0:step===1?![1,2,3].includes(i):i<4);steps.querySelectorAll('li').forEach((li,i)=>{if(i===step)li.setAttribute('aria-current','step');else li.removeAttribute('aria-current');});back.hidden=step!==1;}
-    document.addEventListener('zfsas:migration-state',event=>{const data=event.detail;if(data.active)show(2);else if(data.reviewed)show(1);});
-    show(0);
-  }
   root.addEventListener('toggle',event=>{
     const menu=event.target;if(!menu.matches?.('.ui-action-menu'))return;
     if(menu.open){root.querySelectorAll('.ui-action-menu[open]').forEach(other=>{if(other!==menu)other.open=false;});}

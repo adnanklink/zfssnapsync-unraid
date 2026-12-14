@@ -49,24 +49,10 @@ if ($action === 'resume') {
     if (!zfsas_ops_resume_schedule($jobId, $error)) {
         zfsas_emit_marked_json(['ok' => false, 'error' => $error ?: 'Unable to resume schedule.'], 409);
     }
-    zfsas_ops_start_queue_kicker($error);
     zfsas_emit_marked_json(['ok' => true, 'message' => 'Schedule resumed. Canceled runs remain canceled.']);
 }
 if ($action === 'retry') {
-    if (!zfsas_ops_retry_send_job($jobId, $error)) {
-        zfsas_emit_marked_json([
-            'ok' => false,
-            'error' => $error ?: 'Unable to retry the selected send job.',
-        ], 400);
-    }
-
-    $kickError = null;
-    zfsas_ops_start_queue_kicker($kickError);
-
-    zfsas_emit_marked_json([
-        'ok' => true,
-        'message' => 'Send job queued for retry.',
-    ]);
+    zfsas_emit_marked_json(['ok'=>false, 'error'=>zfsas_ops_legacy_retry_error($jobId)], 409);
 }
 
 if ($action === 'cancel') {

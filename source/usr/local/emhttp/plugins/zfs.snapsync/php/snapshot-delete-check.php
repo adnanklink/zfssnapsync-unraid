@@ -12,12 +12,15 @@ if (!$approval || ($approval['version'] ?? null) !== 1 || ($approval['taskId'] ?
     || ($approval['jobId'] ?? '') !== $jobId || ($approval['batch']['token'] ?? '') !== $match[1]
     || ($approval['batch']['action'] ?? '') !== 'delete') { echo 'Captured deletion approval does not match the grant'; exit(1); }
 $batch = $approval['batch']; $batch['items'] = [$approval['item']];
-if (!$batch || empty($batch['approvedAt']) || $batch['configRevision'] !== zfsas_config_revision(zfsas_sm_plugin_config_dir())) { echo 'Batch approval or configuration changed'; exit(1); }
+try { $pair=zfsas_config_read_pair(zfsas_sm_plugin_config_dir()); }
+catch (RuntimeException|JsonException $error) { echo 'Cannot verify cleanup settings'; exit(1); }
+if (!$batch || empty($batch['approvedAt']) || $batch['configRevision'] !== $pair['revision']) { echo 'Batch approval or configuration changed'; exit(1); }
 $found = false;
 foreach ($batch['items'] as $item) { if ($item['snapshot'] === $snapshot && $item['guid'] === $guid && !empty($item['candidate'])) { $found = true; break; } }
 if (!$found) { echo 'Snapshot was not approved'; exit(1); }
-$rows = zfsas_sm_dataset_snapshots($batch['dataset'], $error, true);
+$rows = zfsas_sm_dataset_snapshots($batch['dataset'], $error, true, $pair);
 if ($error) { echo $error; exit(1); }
+if ($pair['revision'] !== zfsas_config_revision(zfsas_sm_plugin_config_dir())) { echo 'Configuration changed during inventory'; exit(1); }
 foreach ($rows as &$row) {
     zfsas_sm_ignore_owned_pending($row, $batch);
     // Only the exact captured mutation may ignore its other registered owners.
@@ -37,7 +40,7 @@ foreach ($rows as $row) {
 }
 if (!$eligible) { echo 'Snapshot metadata changed before deletion'; exit(1); }
 if (!isset($batch['cleanupMode'])) { exit(0); }
-$config = zfsas_send_parse_config_file(zfsas_sm_plugin_config_dir() . '/zfs_snapsync.conf', zfsas_auto_defaults());
-$plan = zfsas_sm_cleanup_plan($rows, $batch['cleanupMode'], $config, time(), $batch['managedOnly']);
+try { $plan = zfsas_sm_cleanup_plan($rows, $batch['cleanupMode'], $pair['auto'], time(), $batch['managedOnly']); }
+catch (InvalidArgumentException $error) { echo $error->getMessage(); exit(1); }
 foreach ($plan as $item) { if ($item['snapshot'] === $snapshot && $item['guid'] === $guid && $item['candidate']) { exit(0); } }
 echo 'Cleanup eligibility changed before deletion'; exit(1);

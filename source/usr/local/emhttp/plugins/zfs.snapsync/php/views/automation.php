@@ -56,7 +56,7 @@
                   <tr class="zfsas-dataset-row<?php echo !empty($row['locked']) ? ' zfsas-row-locked' : ''; ?>" data-pool="<?php echo h($row['pool']); ?>">
                     <td class="zfsas-center">
                       <input type="hidden" name="dataset_name[<?php echo (int) $index; ?>]" value="<?php echo h($row['dataset']); ?>">
-                      <input class="zfsas-dataset-checkbox" aria-label="Select <?php echo h($row['dataset']); ?>" type="checkbox" name="dataset_selected[<?php echo (int) $index; ?>]" value="1" <?php echo $row['selected'] ? 'checked' : ''; ?> <?php echo !empty($row['locked']) ? 'disabled' : ''; ?>>
+                      <input class="zfsas-dataset-checkbox" aria-label="Select <?php echo h($row['dataset']); ?>" type="checkbox" name="dataset_selected[<?php echo (int) $index; ?>]" value="1" <?php echo $row['selected'] ? 'checked' : ''; ?> <?php echo !empty($row['locked']) && !$row['selected'] ? 'disabled' : ''; ?>>
                     </td>
                     <td>
                       <div class="zfsas-dataset-cell">
@@ -64,7 +64,7 @@
                           <code><?php echo h($row['dataset']); ?></code>
                           <span class="zfsas-pool-chip"><?php echo h($row['pool']); ?></span>
                           <?php if (!empty($row['locked'])) : ?>
-                            <span class="zfsas-badge">Reserved for ZFS Send destination</span>
+                            <span class="zfsas-badge"><?= $row['selected'] ? 'Local receiver conflict. Deselect here or change the replication destination before saving.' : 'Reserved for ZFS Send destination' ?></span>
                           <?php endif; ?>
                           <?php if (!$row['available']) : ?>
                             <span class="zfsas-badge" data-undetected>Not currently detected</span>
@@ -73,7 +73,7 @@
                       </div>
                     </td>
                     <td class="zfsas-threshold-col">
-                      <input class="zfsas-input zfsas-threshold-input" name="dataset_threshold[<?php echo (int) $index; ?>]" value="<?php echo h($row['threshold']); ?>" <?php echo !empty($row['locked']) ? 'disabled' : ''; ?>>
+                      <input class="zfsas-input zfsas-threshold-input" aria-label="Minimum free space for <?= h($row['dataset']) ?> (K, M, G or T)" name="dataset_threshold[<?php echo (int) $index; ?>]" value="<?php echo h($row['threshold']); ?>" <?php echo !empty($row['locked']) ? 'disabled' : ''; ?>>
 
                     </td>
                   </tr>

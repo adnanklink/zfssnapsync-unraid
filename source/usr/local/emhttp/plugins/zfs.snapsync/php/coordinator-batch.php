@@ -39,11 +39,15 @@ function zfsas_coordinator_project_batch(ZfsasCoordinatorState $journal, string 
             $batch['items'][] = array_replace($spec, $item['result'] ?? [], ['state'=>$item['state']]);
         }
         $run = $journal->state['runs'][$task['runId']];
-        $batch['state'] = in_array($run['state'], ['canceling', 'canceled'], true) ? $run['state'] : 'running';
-        if ($batch['state'] === 'running' && !array_filter($batch['items'],
-            static fn($item) => in_array($item['state'], ['queued', 'running', 'deleting'], true))) {
-            $batch['state'] = 'complete';
-        }
+        $pending = array_filter($batch['items'],
+            static fn($item) => in_array($item['state'], ['queued', 'running', 'deleting'], true));
+        // Cancellation commits the run before all delegated item outcomes
+        // have been folded back in. Never publish a terminal but active list.
+        $batch['state'] = match ($run['state']) {
+            'canceling' => 'canceling',
+            'canceled' => $pending ? 'canceling' : 'canceled',
+            default => $pending ? 'running' : 'complete',
+        };
         if (zfsas_sm_read_json_file($path) !== $batch) { zfsas_sm_batch_store($batch); }
         return true;
     } finally { flock($lock, LOCK_UN); fclose($lock); }

@@ -21,9 +21,9 @@ function zfsas_send_cleanup_policies(array $config): array
     return $jobs;
 }
 
-function zfsas_send_cleanup_mode(array $config, array $job): string
+function zfsas_send_cleanup_mode(array $config, array $job, ?array $policies=null): string
 {
-    $mode = zfsas_send_cleanup_policies($config)[$job['id']] ?? 'retention_only';
+    $mode = ($policies ?? zfsas_send_cleanup_policies($config))[$job['id']] ?? 'retention_only';
     if ($mode === 'older_anchors' && !in_array($job['transport'] ?? 'local',['local','ssh'],true)) {
         throw new InvalidArgumentException('Retention anchor cleanup requires local or SSH replication.');
     }
@@ -34,6 +34,9 @@ function zfsas_send_cleanup_mode(array $config, array $job): string
 function zfsas_send_cleanup_save(array $previous, array $jobs, array $choices): string
 {
     $old = zfsas_send_cleanup_policies($previous); $result = [];
+    if (isset($previous['SEND_JOBS'])) {
+        $old=array_intersect_key($old,array_column(zfsas_send_parse_jobs($previous['SEND_JOBS']),null,'id'));
+    }
     foreach ($jobs as $job) {
         $id = $job['id']; $mode = $choices[$id] ?? $old[$id] ?? 'retention_only';
         if (!in_array($mode, ['retention_only', 'older_anchors'], true)

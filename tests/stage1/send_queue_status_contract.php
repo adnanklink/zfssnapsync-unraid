@@ -48,8 +48,8 @@ function write_send_job($epoch, $id, $action, $state, $phase, $source, $destinat
         'LAST_ERROR' => '',
         'PROGRESS_PERCENT' => '5',
     ];
-    $path = zfsas_ops_job_path($id, $epoch);
-    assert_true(zfsas_ops_write_job_file($path, $job), "unable to write {$id}");
+    $path = zfsas_ops_jobs_dir() . '/' . $id . '.job';
+    assert_true(zfsas_ops_write_job_file_unlocked($path, $job), "unable to write {$id}");
 }
 
 $root = zfsas_ops_root_dir();
@@ -68,12 +68,22 @@ try {
     write_send_job(1001, 'finalize-feedfacecafe-manual-1001', 'finalize', 'failed', 'failed', 'source/data', 'backup/data', 'Finalizer failed.');
 
     write_send_job(1002, 'ambiguous-intent', 'prepare', 'failed', 'failed', 'source/data', 'backup/data');
-    $intentPath = zfsas_ops_job_path('ambiguous-intent', 1002);
+    $intentPath = zfsas_ops_jobs_dir() . '/ambiguous-intent.job';
     $intent = zfsas_ops_parse_job_file($intentPath);
     $intent['RECOVERY_REQUIRED'] = '1';
-    assert_true(zfsas_ops_write_job_file($intentPath, $intent), 'unable to publish recovery fixture');
-    assert_true(!zfsas_ops_retry_send_job('ambiguous-intent', $retryError), 'ambiguous creation must not retry');
+    assert_true(zfsas_ops_write_job_file_unlocked($intentPath, $intent), 'unable to publish recovery fixture');
+    $before = file_get_contents($intentPath);
+    $retryError = zfsas_ops_legacy_retry_error('ambiguous-intent');
     assert_true(strpos($retryError, 'evidence is incomplete') !== false, 'retry must explain recovery review');
+    assert_true(file_get_contents($intentPath) === $before, 'ambiguous creation must not retry');
+    $stale = zfsas_ops_parse_job_file($intentPath);
+    $stale['JOB_ID']='different-job';
+    $lock = zfsas_ops_state_lock();
+    assert_true((bool) $lock, 'Could not lock legacy state');
+    try {
+        assert_true(!zfsas_ops_publish_cancellation_locked($stale, false) && file_get_contents($intentPath) === $before,
+            'same revision must not authorize a replacement job');
+    } finally { fclose($lock); }
     $payload = zfsas_ops_send_queue_status_payload(20);
     $intentRows = array_values(array_filter($payload['jobs'], fn($row) => $row['id'] === 'ambiguous-intent'));
     assert_true(count($intentRows) === 1 && $intentRows[0]['recoveryRequired'] && !$intentRows[0]['canRetry'], 'recovery status must disable retry');

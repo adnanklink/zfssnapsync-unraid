@@ -31,3 +31,33 @@ reject(fn()=>zfsas_retirement_request($j,['action'=>'retirement_stop','token'=>$
 $session['expires']=time()-1;zfsas_retirement_store($session);reject(fn()=>zfsas_retirement_request($j,['action'=>'retirement_submit','token'=>$token,'confirm'=>true],$pair));
 $session['expires']=time()+300;zfsas_retirement_store($session);reject(fn()=>zfsas_retirement_request($j,['action'=>'retirement_submit','token'=>$token,'confirm'=>true],['revision'=>'changed']));
 echo "PASS: explicit retirement recovery abandonment, foreign references preserved, historical outcome preserved, journal fence, expiry and stale revision\n";
+
+// Once displayed, a temporary protection cannot turn into implicit consent.
+$j->cancel($mixed,time());
+$pair=['revision'=>'revision'];
+$token=bin2hex(random_bytes(16));
+$session['token']=$token;
+$session['reviewRun']=$review;
+$session['targets']=[['dataset'=>'tank/data','role'=>'source','transport'=>'local']];
+$session['expires']=time()+300;
+zfsas_retirement_store($session);
+$first=hash('sha256','excluded');$second=hash('sha256','selected');
+$rows=[];
+foreach ([$first,$second] as $key) {
+    $rows[$key]=['key'=>$key,'snapshot'=>$key===$first?$ref['snapshot']:'tank/data@auto-B','guid'=>$key===$first?'100':'200',
+        'txg'=>'1','created'=>'1','reason'=>'','selected'=>true];
+}
+$path='/tmp/zfs-snapsync-coordinator/attempt-inputs/'.hash('sha256',$review.':target').'.retirement-review.json';
+file_put_contents($path,json_encode(['target'=>$session['targets'][0]+['datasetGuid'=>'10','endpoint'=>'local'],'rows'=>$rows]));
+$reviewed=zfsas_retirement_request($j,['action'=>'retirement_status','token'=>$token],$pair);
+check($reviewed['selected']===1 && !$reviewed['rows'][0]['selected'],'Review did not exclude protected snapshot');
+$j->state['runs'][$foreign]['recoveryResolvedBy']='explicit-release';
+$j->commit();
+$submit=['action'=>'retirement_submit','token'=>$token,'confirm'=>true,'reviewId'=>$reviewed['reviewId'],'selectedCount'=>1];
+reject(fn()=>zfsas_retirement_request($j,array_replace($submit,['selectedCount'=>2]),$pair));
+reject(fn()=>zfsas_retirement_request($j,array_replace($submit,['reviewId'=>'stale']),$pair));
+reject(fn()=>zfsas_retirement_request($j,$submit+['included'=>[$first]],$pair));
+$admitted=zfsas_retirement_request($j,$submit,$pair);
+$tasks=$j->state['runs'][$admitted['deleteRun']]['tasks'];
+check(count($tasks)===1 && $j->state['tasks'][$tasks[0]]['parameters']['deleteJob']['SNAPSHOT']==='tank/data@auto-B','Expired protection expanded deletion');
+echo "PASS: retired selection frozen across reference expiry, stale tabs and count drift\n";

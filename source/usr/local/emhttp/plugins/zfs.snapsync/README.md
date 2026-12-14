@@ -12,7 +12,7 @@ Cleanup previews default to Auto Snapshot-managed snapshots. Zero-change and con
 
 Cancel persists the decision for the whole replication run before terminating processes and pauses its schedule until Resume. Receives no longer force rollback or destroy destinations to reseed. Prefix overlap is rejected on both settings pages and on the server. Restore tuning defaults requires Save and preserves datasets, prefixes, connections and schedule pauses. Concurrent/stale settings saves are rejected. The UI uses bounded polling and asynchronous dataset discovery.
 
-Upgrade/removal preserves queue records and lock files and verifies process shutdown. Failed upgrade shutdown leaves a maintenance marker under the plugin configuration directory; resolve the reported process issue and rerun installation.
+Use the plugin installer for upgrades and removal. SnapSync checks worker ownership and blocks package changes while migration is active. A busy preflight leaves the installed package in place. An interrupted installation or removal can leave a maintenance marker that blocks scheduling and migration. Resolve the reported problem and retry through the installer when idle. Preserve pending migration checkpoints and both copies for inspection.
 
 ### Backup protection and writable restores
 

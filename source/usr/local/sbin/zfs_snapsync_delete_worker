@@ -541,7 +541,7 @@ execute_remote_snapshot_delete() {
 }
 
 process_send_checkpoint_delete() {
-  local snapshot basename schedule_job_id source_root dest_root prefix delete_scope
+  local snapshot basename schedule_job_id delete_scope
   local -A job=()
 
   queue_load_job_assoc "$CURRENT_JOB_ID" job || return 1
@@ -569,10 +569,6 @@ process_send_checkpoint_delete() {
     fail_delete_job "Cannot delete ${basename} because it is still the latest common scheduled-send checkpoint. Run another successful send first."
     return 0
   fi
-
-  source_root="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]}"
-  dest_root="${SCHEDULE_DEST_ROOT[$schedule_job_id]}"
-  prefix="$(job_prefix_for_schedule "$schedule_job_id")"
 
   if [[ "$delete_scope" == "checkpoint" ]]; then
     fail_delete_job "Legacy tree deletion was rejected; select individual snapshots again."
@@ -621,7 +617,10 @@ process_delete_job() {
     return 0
   fi
   load_send_config
-  parse_send_jobs_config
+  if ! parse_send_jobs_config; then
+    fail_delete_job "Unable to load replication settings for deletion checks."
+    return 0
+  fi
   if [[ "$CURRENT_JOB_ID" != sm-* ]]; then
     if ! prefix_configuration_safe || [[ -z "${checked_job[SEND_CONFIG_HASH]:-}" || "${checked_job[SEND_CONFIG_HASH]}" != "$LOADED_SEND_CONFIG_HASH" ]]; then
       skip_delete_job "Cleanup configuration changed or prefixes conflict; plan cleanup again."

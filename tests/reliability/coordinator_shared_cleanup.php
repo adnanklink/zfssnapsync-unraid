@@ -107,7 +107,7 @@ for($n=0;$n<2;$n++) {
     $batchToken=str_repeat((string)($n+1),32);
     $item=['identity'=>'tank/data@manual#321','snapshot'=>'tank/data@manual','guid'=>'321','candidate'=>true,'state'=>'queued'];
     $parent=$j->submit('review-'.$n,['manual'=>true,'tasks'=>['items'=>['kind'=>'batch','items'=>[$item],
-        'parameters'=>['batch'=>['token'=>$batchToken,'action'=>'delete','approvedAt'=>140,'configRevision'=>'reviewed']]]]],140)['runId'];
+        'parameters'=>['batch'=>['token'=>$batchToken,'action'=>'delete','approvedAt'=>140,'configRevision'=>zfsas_config_revision('/boot/config/plugins/zfs.snapsync')]]]]],140)['runId'];
     $itemId=$j->state['tasks'][$parent.':items']['items'][0];
     $manual=$j->submit('manual-'.$n,['tasks'=>['delete'=>['kind'=>'delete','parameters'=>[
         'ownerRunId'=>$parent,'ownerItemId'=>$itemId,'deleteJob'=>['JOB_ID'=>'sm-'.$batchToken.'-item',

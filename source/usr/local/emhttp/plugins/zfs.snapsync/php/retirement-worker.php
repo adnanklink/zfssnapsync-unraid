@@ -15,6 +15,9 @@ try{
     if($p['phase']==='retirement_review'){
         $target=$p['target'];$context=zfsas_receiver_context(['transport'=>$target['transport'],'destination'=>$target['dataset']],$p['connection']);
         $target['endpoint']=$context['endpoint'];if($context['capture'])$target['receiverCapture']=$context['capture'];
+        $pair=zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
+        if ($pair['revision']!==$revision || !isset($p['source'])) throw new InvalidArgumentException('Review retirement again with current settings.');
+        zfsas_retirement_check_target($target,$p['source'],$pair);
         $capture=zfsas_retirement_inventory($target,$context['read'],$p['prefixes']);
         $output=dirname($path).'/'.hash('sha256',$task).'.retirement-review.json';$text=json_encode($capture,JSON_THROW_ON_ERROR);
         if(file_put_contents($output.'.pending',$text)!==strlen($text)||!rename($output.'.pending',$output))throw new RuntimeException('Cannot publish retirement inventory.');
@@ -23,8 +26,6 @@ try{
         $target=$p['retirement']['target'];$row=$p['retirement']['row'];$job=$p['deleteJob'];$read=[ZfsasReplicationInspection::class,'command'];
         if(isset($p['receiverCapture'])){$capture=$p['receiverCapture'];$reader=new ZfsasSshReceiverRead($capture['config'],$capture['identity']['pool'],[],$capture['identity']);$read=[$reader,'read'];}
         $locks=$target['endpoint']==='local'?[]:zfsas_ops_dataset_gates($target['dataset'],$target['endpoint']);
-        // Local gates are held by the shell wrapper; avoid taking them twice.
-        if($target['endpoint']==='local'){$locks=[];}
         if($locks===false)$result=['outcome'=>'wait','reason'=>'resource','message'=>'Another operation owns this receiver.'];
         else try{
             $check=static function()use($target,$row,$read,$revision):array{

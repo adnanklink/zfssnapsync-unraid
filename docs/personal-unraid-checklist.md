@@ -5,32 +5,26 @@ PASS / FAIL / NOT TESTED for each item, with the operation ID and relevant logs.
 This supplements [host acceptance](host-acceptance.md); one personal server cannot
 establish compatibility with every supported Unraid version.
 
-## Install the experimental release
+## Identify the candidate before installation
 
-In Unraid **Plugins → Install Plugin**, use:
+The `main` install URL serves [experimental version 2026.12.14.01](releases/2026.12.14.01.json)
+with the [audit fixes](../AUDIT_REMEDIATION.md). Read the [data-loss
+warning](../README.md). Do not exercise destructive operations on valuable data.
 
-```text
-https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/zfs.snapsync.plg
-```
-
-Confirm version **2026.09.28.01** after activation. This installs the testing build
-of the existing SnapSync plugin, not a separate side-by-side plugin. Its update URL
-tracks main, which now distributes this experimental release. Preserve configuration before installation; do not downgrade with active
-work or assume an older coordinator can read the candidate's runtime journal.
-
-Package SHA-256:
-`bffb71cfb032cc6a1c007e6b8a39018e4c08911aa8835f4bd69631da4757243b`.
-Candidate metadata is in `dist/testing/candidate.json`. It is not a passing
-production acceptance certificate. The release record explicitly declares pending host acceptance; production-ready
-promotion still requires complete evidence.
+For remediation testing, use the release manifest on a
+dedicated test system. Compare the downloaded package with the SHA-256 in the linked release record,
+install through **Plugins → Install Plugin** and verify the activated version.
+This replaces the existing SnapSync plugin. Preserve configuration and any
+pending migration files before changing packages. Avoid downgrades while work
+or recovery is active. An older coordinator may reject newer RAM records.
 
 ## Before starting
 
 - [ ] Record Unraid and OpenZFS versions, candidate version, source commit, package
   SHA-256, browser/client host, receiver host-key fingerprint and test dataset roots.
   Never include passwords, private keys or receive-token contents in reports.
-- [ ] Verify you installed the candidate containing **Stop automation and clean up…**.
-  Pushing source to main alone does not update the published plugin package.
+- [ ] Confirm the candidate contains the reviewed source and its acceptance input
+  digest matches the tested checkout. Source changes alone leave the package unchanged.
 - [ ] Back up plugin configuration and inventory existing jobs/schedules. Use new,
   disposable source and destination datasets, including one child dataset and an
   unrelated sibling. Keep copies of test files outside those datasets.

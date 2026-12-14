@@ -23,7 +23,7 @@ final class ZfsasCoordinatorExecutor
         $this->journal = $journal; $this->root = $root; $this->command = $command; $this->outcome = $outcome; $this->onTransition = $onTransition;
         $this->receiverStopped = $receiverStopped;
         $this->limits = $limits + ['auto' => 1, 'send' => 1, 'prepare' => 16, 'delete' => 1, 'batch' => 16, 'finalize' => 16];
-        if (!is_dir($runtime) && !mkdir($runtime, 0770, true)) { throw new RuntimeException('Cannot create coordinator ownership directory.'); }
+        zfsas_private_directory($runtime);
         $this->generation = bin2hex(random_bytes(24)); $this->generationFile = $runtime . '/generation';
         self::publish($this->generationFile, $this->generation);
         $changed = false;

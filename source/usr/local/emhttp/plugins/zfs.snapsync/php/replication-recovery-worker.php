@@ -15,13 +15,16 @@ try{
         if($p['phase']==='recovery_scan'){
             $members=$p['members'] ?: zfsas_replication_membership($p['job']);$tasks=[];
             $context=zfsas_receiver_context($p['job'],$p['receiverConfig'] ?? []);
+            $pair=zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
+            if ($p['revision']!==$pair['revision']) throw new InvalidArgumentException('Settings changed. Review recovery again.');
+            zfsas_check_receiver_scope($p['job'],$context['endpoint'],$pair['auto']);
             $receivers=zfsas_recovery_receivers($p['job'],$context['read']);
             foreach($members as $i=>$member){
                 $parent=substr($member['destination'],0,strrpos($member['destination'],'/'));
                 $member['receiverGuid']=$receivers[$member['destination']] ?? null;
                 $member['receiverParentGuid']=$receivers[$parent] ?? null;
                 if ($context['capture']!==null) {$member['receiverCapture']=$context['capture'];$member['transport']='ssh';}
-                $tasks['member-'.$i]=['kind'=>'prepare','dataset'=>$member['source'],'parameters'=>$member+['phase'=>'recovery_member_review','revision'=>$p['revision']]];
+                $tasks['member-'.$i]=['kind'=>'prepare','dataset'=>$member['source'],'parameters'=>$member+['phase'=>'recovery_member_review','revision'=>$p['revision'],'rateLimit'=>$p['rateLimit'] ?? '0']];
             }
             $tasks['finish']=['kind'=>'finalize','dataset'=>$p['job']['source'],'parameters'=>['phase'=>'recovery_review_finish','revision'=>$p['revision']], 'dependencies'=>array_keys($tasks)];
             zfsas_replication_publish_plan(['tasks'=>$tasks],$sequence);

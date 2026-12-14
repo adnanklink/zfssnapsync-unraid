@@ -1,15 +1,11 @@
 <?php
+require_once __DIR__.'/private-storage.php';
 
 require_once __DIR__ . '/response-helpers.php';
 
 function zfsas_migrate_trim($value)
 {
     return trim((string) $value);
-}
-
-function zfsas_migrate_h($value)
-{
-    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
 }
 
 function zfsas_migrate_plugin_dir()
@@ -42,42 +38,21 @@ function zfsas_migrate_log_file()
     return '/var/log/zfs_snapsync_migrate_datasets.log';
 }
 
-function zfsas_migrate_log_archive_file()
-{
-    return '/var/log/zfs_snapsync_migrate_datasets.archive.log';
-}
-
 function zfsas_migrate_worker_script()
 {
     return '/usr/local/sbin/zfs_snapsync_migrate_datasets';
 }
 
-function zfsas_migrate_apply_owner($path)
-{
-    @chown($path, 'nobody');
-    @chgrp($path, 'users');
-}
-
 function zfsas_migrate_ensure_dir($path)
 {
-    if (!is_dir($path)) {
-        @mkdir($path, 0775, true);
-    }
-    @chmod($path, 0775);
-    zfsas_migrate_apply_owner($path);
-    return is_dir($path);
+    zfsas_private_directory($path);
+    return true;
 }
 
 function zfsas_migrate_ensure_storage()
 {
     return zfsas_migrate_ensure_dir(zfsas_migrate_plugin_dir())
         && zfsas_migrate_ensure_dir(zfsas_migrate_logs_dir());
-}
-
-function zfsas_migrate_kv_escape($value)
-{
-    $value = str_replace('\\', '\\\\', (string) $value);
-    return str_replace('"', '\\"', $value);
 }
 
 function zfsas_migrate_kv_unescape($value)
@@ -155,9 +130,42 @@ function zfsas_migrate_is_pid_running($pid)
     return $exitCode === 0;
 }
 
-function zfsas_migrate_current_status()
+function zfsas_migrate_active_state(string $state): bool
+{
+    return in_array($state, ['preparing', 'recovering', 'stopping_containers', 'migrating',
+        'waiting_for_space', 'restarting_containers', 'retrying_container_start'], true);
+}
+
+function zfsas_migrate_summary(): array
 {
     $status = zfsas_migrate_read_status();
+    $state = (string) ($status['STATE'] ?? '');
+    $pid = (int) ($status['PID'] ?? 0);
+    $stateShouldHaveWorker = zfsas_migrate_active_state($state);
+    $checkpoint = '/boot/config/plugins/zfs.snapsync/dataset_migrator/recovery.env';
+    $status['recoveryPending'] = file_exists($checkpoint) || is_link($checkpoint);
+    $pidIsRunning = zfsas_migrate_is_pid_running($pid);
+    $status['isActive'] = $stateShouldHaveWorker && $pidIsRunning;
+    $status['isStale'] = $stateShouldHaveWorker && !$pidIsRunning;
+    if ($status['isStale']) {
+        $status['STATE'] = 'failed';
+        $status['CURRENT_STEP'] = 'interrupted';
+        $status['MESSAGE'] = 'Dataset migrator worker stopped before it finished. Review the log and restart the migration or recovery if needed.';
+        $status['LAST_ERROR'] = $status['MESSAGE'];
+        $status['WAITING_FOR_SPACE'] = '0';
+    }
+
+    if ($status['recoveryPending'] && !$status['isActive'] && ($status['STATE'] ?? '') !== 'failed') {
+        $status['STATE'] = 'failed';
+        $status['CURRENT_STEP'] = 'recovery_pending';
+        $status['MESSAGE'] = 'Migration recovery is pending. Preserve both copies and inspect the checkpoint and worker log.';
+    }
+    return $status;
+}
+
+function zfsas_migrate_current_status(): array
+{
+    $status = zfsas_migrate_summary();
     $status['folders'] = zfsas_migrate_read_tsv_rows(zfsas_migrate_folders_file(), [
         'name',
         'sourcePath',
@@ -178,21 +186,6 @@ function zfsas_migrate_current_status()
         'lastError',
     ]);
 
-    $state = (string) ($status['STATE'] ?? '');
-    $pid = (int) ($status['PID'] ?? 0);
-    $activeStates = ['preparing', 'stopping_containers', 'migrating', 'waiting_for_space', 'restarting_containers', 'retrying_container_start'];
-    $stateShouldHaveWorker = in_array($state, $activeStates, true);
-    $pidIsRunning = zfsas_migrate_is_pid_running($pid);
-    $status['isActive'] = $stateShouldHaveWorker && $pidIsRunning;
-    $status['isStale'] = $stateShouldHaveWorker && !$pidIsRunning;
-    if ($status['isStale']) {
-        $status['STATE'] = 'failed';
-        $status['CURRENT_STEP'] = 'interrupted';
-        $status['MESSAGE'] = 'Dataset migrator worker stopped before it finished. Review the log and restart the migration or recovery if needed.';
-        $status['LAST_ERROR'] = $status['MESSAGE'];
-        $status['WAITING_FOR_SPACE'] = '0';
-    }
-
     return $status;
 }
 
@@ -205,21 +198,17 @@ function zfsas_migrate_exec_lines($command, &$exitCode = null)
     return $output;
 }
 
-function zfsas_migrate_is_valid_dataset_name($dataset)
+function zfsas_migrate_is_valid_target(string $dataset, string $name): bool
 {
-    return zfsas_is_valid_dataset_name($dataset);
-}
-
-function zfsas_migrate_is_valid_child_name($name)
-{
-    return preg_match('/^[A-Za-z0-9._:+\-]+$/', (string) $name) === 1;
+    return $name !== '.zfs' && !str_contains($name, '/') && !str_contains($name, '.__migration_tmp__.')
+        && zfsas_is_valid_dataset_name($dataset . '/' . $name);
 }
 
 function zfsas_migrate_dataset_mountpoint($dataset, &$error = null)
 {
     $error = null;
     $dataset = zfsas_migrate_trim($dataset);
-    if ($dataset === '' || !zfsas_migrate_is_valid_dataset_name($dataset)) {
+    if ($dataset === '' || !zfsas_is_valid_dataset_name($dataset)) {
         $error = 'Dataset is invalid.';
         return '';
     }
@@ -283,14 +272,15 @@ function zfsas_migrate_list_datasets(&$error = null)
     return $rows;
 }
 
-function zfsas_migrate_directory_size_bytes($path)
+function zfsas_migrate_directory_size_bytes(string $path): ?int
 {
-    $command = 'du -skx ' . escapeshellarg($path) . ' | awk \'{print $1 * 1024}\'';
-    $lines = zfsas_migrate_exec_lines($command, $exitCode);
-    if ($exitCode !== 0 || !isset($lines[0]) || !preg_match('/^[0-9]+$/', trim((string) $lines[0]))) {
+    // du can print a partial total before failing. Parse KiB only on success.
+    $lines = zfsas_migrate_exec_lines('du -skx -- ' . escapeshellarg($path), $exitCode);
+    if ($exitCode !== 0 || count($lines) !== 1 || !preg_match('/^([0-9]+)\s/', $lines[0], $match)
+        || (int)$match[1] > intdiv(PHP_INT_MAX, 1024)) {
         return null;
     }
-    return (int) trim((string) $lines[0]);
+    return (int)$match[1] * 1024;
 }
 
 function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes = true)
@@ -322,6 +312,10 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
 
     $mountMap = [];
     $allMounts = zfsas_migrate_exec_lines('zfs list -H -o name,mountpoint -t filesystem', $mountExit);
+    if ($mountExit || $childExit || !$allMounts || !$lines) {
+        $error = 'Cannot verify child datasets and mountpoints. Retry preview.';
+        return [];
+    }
     if ($mountExit === 0) {
         foreach ($allMounts as $line) {
             $parts = preg_split('/\t+/', trim((string) $line));
@@ -334,7 +328,7 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
 
     $rows = [];
     $eligibleCount = 0;
-    $eligibleBytes = 0;
+    $eligibleBytes = $includeSizes ? 0 : null;
 
     try {
         $iterator = new DirectoryIterator($mountpoint);
@@ -360,7 +354,7 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
         $name = $entry->getFilename();
         $path = $entry->getPathname();
         $targetDataset = $dataset . '/' . $name;
-        $sizeBytes = $includeSizes ? zfsas_migrate_directory_size_bytes($path) : null;
+        $sizeBytes = null;
         $state = 'eligible';
         $message = 'Will be migrated into its own child dataset.';
         $eligible = true;
@@ -369,7 +363,7 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
             $state = 'temp_leftover';
             $message = 'Leftover temporary directory from an earlier migration attempt.';
             $eligible = false;
-        } elseif (!zfsas_migrate_is_valid_child_name($name)) {
+        } elseif (!zfsas_migrate_is_valid_target($dataset, $name)) {
             $state = 'invalid_name';
             $message = 'Folder name is not a safe ZFS child dataset name.';
             $eligible = false;
@@ -397,8 +391,13 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
 
         if ($eligible) {
             $eligibleCount += 1;
-            if ($includeSizes && $sizeBytes !== null) {
-                $eligibleBytes += (int) $sizeBytes;
+            if ($includeSizes) {
+                $sizeBytes = zfsas_migrate_directory_size_bytes($path);
+                if ($sizeBytes === null || $eligibleBytes === null || $sizeBytes > PHP_INT_MAX - $eligibleBytes) {
+                    $eligibleBytes = null;
+                } else {
+                    $eligibleBytes += $sizeBytes;
+                }
             }
         }
 
@@ -426,38 +425,6 @@ function zfsas_migrate_preview_dataset($dataset, &$error = null, $includeSizes =
     ];
 }
 
-function zfsas_migrate_reset_runtime_files()
-{
-    $paths = [
-        zfsas_migrate_status_file(),
-        zfsas_migrate_folders_file(),
-        zfsas_migrate_containers_file(),
-        zfsas_migrate_log_file(),
-    ];
-
-    foreach ($paths as $path) {
-        if (is_file($path)) {
-            @unlink($path);
-        }
-    }
-}
-
-function zfsas_migrate_startup_error_message()
-{
-    $status = zfsas_migrate_read_status();
-    $message = zfsas_migrate_trim($status['LAST_ERROR'] ?? $status['MESSAGE'] ?? '');
-    if ($message !== '') {
-        return $message;
-    }
-
-    $logLines = zfsas_migrate_status_log_tail(10);
-    if (!empty($logLines)) {
-        return zfsas_migrate_trim((string) end($logLines));
-    }
-
-    return '';
-}
-
 function zfsas_migrate_wait_for_start($dataset, $pid, &$error = null)
 {
     $error = null;
@@ -465,117 +432,29 @@ function zfsas_migrate_wait_for_start($dataset, $pid, &$error = null)
     $dataset = zfsas_migrate_trim($dataset);
     $pid = (int) $pid;
 
-    while (microtime(true) < $deadline) {
+    do {
         clearstatcache();
-        $status = zfsas_migrate_current_status();
+        $status = zfsas_migrate_summary();
         $statusDataset = zfsas_migrate_trim($status['DATASET'] ?? '');
         $statusState = zfsas_migrate_trim($status['STATE'] ?? '');
 
-        if ($statusDataset === $dataset && $statusState !== '' && (int) ($status['PID'] ?? 0) === $pid) {
-            return true;
+        if ($pid > 0 && $statusDataset === $dataset && (int) ($status['PID'] ?? 0) === $pid) {
+            if ($status['isActive'] || $statusState === 'complete') {
+                return true;
+            }
+            if ($statusState === 'failed') {
+                $error = ($status['LAST_ERROR'] ?? '') ?: ($status['MESSAGE'] ?? '') ?: 'Dataset migration failed during startup.';
+                return false;
+            }
         }
-
-        if ($pid > 0 && zfsas_migrate_is_pid_running($pid)) {
-            usleep(200000);
-            continue;
+        if (!zfsas_migrate_is_pid_running($pid)) {
+            $error = 'Dataset migrator exited before reporting startup. Check the worker log.';
+            return false;
         }
-
-        $error = zfsas_migrate_startup_error_message();
-        if ($error === '') {
-            $error = 'Dataset migrator exited before it reported startup status.';
-        }
-        return false;
-    }
-
-    $status = zfsas_migrate_current_status();
-    if (zfsas_migrate_trim($status['DATASET'] ?? '') === $dataset && zfsas_migrate_trim($status['STATE'] ?? '') !== '' && (int) ($status['PID'] ?? 0) === $pid) {
-        return true;
-    }
-
-    if ($pid > 0 && zfsas_migrate_is_pid_running($pid)) {
-        return true;
-    }
-
-    $error = zfsas_migrate_startup_error_message();
-    if ($error === '') {
-        $error = 'Dataset migrator did not report startup status in time.';
-    }
+        usleep(200000);
+    } while (microtime(true) < $deadline);
+    $error = 'Could not confirm migration startup. Check the worker status and log before retrying.';
     return false;
-}
-
-function zfsas_migrate_docker_preflight()
-{
-    if (!is_file('/usr/bin/docker') && !is_file('/usr/local/bin/docker') && !is_file('/bin/docker')) {
-        return [
-            'daemonRunning' => false,
-            'runningContainers' => [],
-            'riskyRestartContainers' => [],
-            'error' => 'Docker CLI is not available on this system.',
-        ];
-    }
-
-    zfsas_migrate_exec_lines('docker info', $infoExit);
-    if ($infoExit !== 0) {
-        return [
-            'daemonRunning' => false,
-            'runningContainers' => [],
-            'riskyRestartContainers' => [],
-            'error' => null,
-        ];
-    }
-
-    $ids = zfsas_migrate_exec_lines('docker ps -q', $psExit);
-    if ($psExit !== 0) {
-        return [
-            'daemonRunning' => true,
-            'runningContainers' => [],
-            'riskyRestartContainers' => [],
-            'error' => 'Unable to query running containers.',
-        ];
-    }
-
-    $running = [];
-    $risky = [];
-    foreach ($ids as $id) {
-        $id = zfsas_migrate_trim($id);
-        if ($id === '') {
-            continue;
-        }
-
-        $inspect = zfsas_migrate_exec_lines(
-            'docker inspect -f ' . escapeshellarg('{{.Id}}|{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}') . ' ' . escapeshellarg($id),
-            $inspectExit
-        );
-        if ($inspectExit !== 0 || !isset($inspect[0])) {
-            continue;
-        }
-
-        $parts = explode('|', (string) $inspect[0]);
-        $row = [
-            'id' => $parts[0] ?? $id,
-            'name' => ltrim((string) ($parts[1] ?? $id), '/'),
-            'restartName' => $parts[2] ?? 'no',
-            'restartMax' => $parts[3] ?? '0',
-        ];
-        $running[] = $row;
-        if (($row['restartName'] ?? 'no') !== 'no') {
-            $risky[] = $row;
-        }
-    }
-
-    usort($running, function ($a, $b) {
-        return strnatcasecmp((string) ($a['name'] ?? ''), (string) ($b['name'] ?? ''));
-    });
-    usort($risky, function ($a, $b) {
-        return strnatcasecmp((string) ($a['name'] ?? ''), (string) ($b['name'] ?? ''));
-    });
-
-    return [
-        'daemonRunning' => true,
-        'runningContainers' => $running,
-        'riskyRestartContainers' => $risky,
-        'error' => null,
-    ];
 }
 
 function zfsas_migrate_status_log_tail($lineCount = 40)
@@ -596,7 +475,7 @@ function zfsas_migrate_status_log_tail($lineCount = 40)
     }));
 }
 
-function zfsas_migrate_start($dataset, &$error = null)
+function zfsas_migrate_start($dataset, $digest, &$error = null)
 {
     if (is_file('/boot/config/plugins/zfs.snapsync/maintenance')) { $error = 'Plugin maintenance is in progress.'; return false; }
     $error = null;
@@ -607,17 +486,21 @@ function zfsas_migrate_start($dataset, &$error = null)
     }
 
     $dataset = zfsas_migrate_trim($dataset);
-    if ($dataset === '' || !zfsas_migrate_is_valid_dataset_name($dataset)) {
+    if ($dataset === '' || !zfsas_is_valid_dataset_name($dataset)) {
         $error = 'Dataset is invalid.';
         return false;
     }
 
-    $current = zfsas_migrate_current_status();
+    $current = zfsas_migrate_summary();
     if (!empty($current['isActive'])) {
         $error = 'A dataset migration is already running.';
         return false;
     }
 
+    if ($current['recoveryPending']) {
+        $error = 'Migration recovery is pending. Preserve both copies and inspect the recovery log before starting another migration.';
+        return false;
+    }
     $preview = zfsas_migrate_preview_dataset($dataset, $previewError, false);
     if ($previewError !== null) {
         $error = $previewError;
@@ -629,6 +512,13 @@ function zfsas_migrate_start($dataset, &$error = null)
         return false;
     }
 
+    require_once __DIR__.'/migration-plan.php';
+    try {
+        if (!is_string($digest) || !hash_equals(zfsas_migration_plan($preview)['digest'],$digest)) {
+            $error = 'Reviewed folders or container mounts changed. Preview again.';
+            return false;
+        }
+    } catch (Throwable $e) { $error = $e->getMessage(); return false; }
     $worker = zfsas_migrate_worker_script();
     if (!is_file($worker) || !is_executable($worker)) {
         $error = 'Dataset migrator worker is missing or not executable.';
@@ -638,7 +528,7 @@ function zfsas_migrate_start($dataset, &$error = null)
     // Runtime files are reset only by the worker after it owns migrator.lock.
 
     $command = 'nohup ' . escapeshellarg($worker)
-        . ' --dataset ' . escapeshellarg($dataset)
+        . ' --dataset ' . escapeshellarg($dataset) . ' --review ' . escapeshellarg($digest)
         . ' > /dev/null 2>&1 < /dev/null & echo $!';
 
     $output = [];

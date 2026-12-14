@@ -235,8 +235,15 @@ const pageOptions = JSON.parse(document.getElementById('automation-options').tex
     var formData = new FormData(form);
     var requestParams = new URLSearchParams();
     formData.forEach(function (value, key) {
-      requestParams.append(key, value);
+      if (!/^dataset_(name|selected|threshold)\[/.test(key)) requestParams.append(key, value);
     });
+    const rows = Array.from(form.querySelectorAll('.zfsas-dataset-checkbox:checked:not(:disabled)'), input => {
+      const row=input.closest('tr');
+      return [row.querySelector('input[type="hidden"]').value,row.querySelector('.zfsas-threshold-input').value];
+    });
+    requestParams.set('dataset_selection',JSON.stringify({
+      version:1,revision:form.elements.config_revision.value,count:rows.length,rows
+    }));
     requestParams.append('ajax', 'save');
 
     var csrfToken = discoverCsrfToken();

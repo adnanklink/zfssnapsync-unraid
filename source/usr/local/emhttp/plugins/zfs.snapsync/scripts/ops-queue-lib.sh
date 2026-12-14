@@ -1,4 +1,8 @@
 #!/bin/bash
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/private-storage-lib.sh
+# shellcheck source=/dev/null
+source /usr/local/emhttp/plugins/zfs.snapsync/scripts/config-numbers.sh
 
 ZFSAS_LOG_HELPER="/usr/local/emhttp/plugins/zfs.snapsync/scripts/log-maintenance-lib.sh"
 if [[ -r "$ZFSAS_LOG_HELPER" ]]; then
@@ -21,12 +25,10 @@ DELETE_QUEUE_INBOX_LOCK_FILE="${OPS_ROOT}/delete-queue.inbox.lock"
 PERSISTED_QUEUE_DIR="${OPS_ROOT}/runtime_queue"
 PERSISTED_DELETE_QUEUE_FILE="${PERSISTED_QUEUE_DIR}/delete-queue.persist"
 FAILED_SEND_LOGS_DIR="/var/log/zfs-snapsync-failed-sends"
-SEND_SCHEDULE_STATE_FILE="${OPS_STATUS_DIR}/send_schedule_state.state"
 RUNTIME_DIR="/var/run/zfs-snapsync-ops"
 QUEUE_MANAGER_LOCK_DIR="${RUNTIME_DIR}/queue-manager.lockdir"
 SEND_WORKER_RUNTIME_DIR="${RUNTIME_DIR}/send-workers"
 SEND_WORKER_LAUNCH_LOCK_DIR="${RUNTIME_DIR}/send-workers.launch.lockdir"
-SEND_TRANSFER_RUNTIME_DIR="${RUNTIME_DIR}/send-transfer-slots"
 DELETE_WORKER_RUNTIME_DIR="${RUNTIME_DIR}/delete-worker"
 DELETE_QUEUE_PID_FILE="${DELETE_WORKER_RUNTIME_DIR}/daemon.pid"
 DELETE_QUEUE_LOCK_DIR="${DELETE_WORKER_RUNTIME_DIR}/daemon.lockdir"
@@ -51,12 +53,8 @@ DEFAULT_SEND_KEEP_DAILY_UNTIL_DAYS="30"
 DEFAULT_SEND_KEEP_WEEKLY_UNTIL_DAYS="183"
 DEFAULT_SEND_SSH_PORT="22"
 DEFAULT_SEND_SSH_USER="root"
-DEFAULT_SEND_SPIPED_LISTEN_HOST="0.0.0.0"
-DEFAULT_SEND_SPIPED_PORT="8023"
 DEFAULT_SEND_SPIPED_REMOTE_PORT="8023"
 DEFAULT_RETRY_DELAYS=(60 300 900)
-POST_DELETE_RECHECK_WAIT_SECONDS="${POST_DELETE_RECHECK_WAIT_SECONDS:-3}"
-POST_DELETE_RECHECK_INTERVAL_SECONDS="${POST_DELETE_RECHECK_INTERVAL_SECONDS:-1}"
 JOB_SUCCESS_TTL_SECONDS="${JOB_SUCCESS_TTL_SECONDS:-5}"
 DELETE_QUEUE_IDLE_TIMEOUT_SECONDS="${DELETE_QUEUE_IDLE_TIMEOUT_SECONDS:-30}"
 
@@ -71,24 +69,18 @@ SEND_SSH_HOST=""
 SEND_SSH_PORT="$DEFAULT_SEND_SSH_PORT"
 SEND_SSH_USER="$DEFAULT_SEND_SSH_USER"
 SEND_SSH_KEY_PATH=""
-SEND_SPIPED_LISTEN_HOST="$DEFAULT_SEND_SPIPED_LISTEN_HOST"
-SEND_SPIPED_PORT="$DEFAULT_SEND_SPIPED_PORT"
 SEND_SPIPED_REMOTE_HOST=""
 SEND_SPIPED_REMOTE_PORT="$DEFAULT_SEND_SPIPED_REMOTE_PORT"
 SEND_SPIPED_KEY_PATH=""
 SEND_JOBS=""
-SEND_SCHEDULE_SPECS="{}"
 
 SCHEDULE_JOB_IDS=()
 declare -A SCHEDULE_SOURCE_ROOT=()
 declare -A SCHEDULE_DEST_ROOT=()
-declare -A SCHEDULE_FREQUENCY=()
-declare -A SCHEDULE_THRESHOLD_RAW=()
 declare -A SCHEDULE_THRESHOLD_BYTES=()
 declare -A SCHEDULE_INCLUDE_CHILDREN=()
 declare -A SCHEDULE_TRANSPORT=()
 declare -A SCHEDULE_PREFIX=()
-declare -A SCHEDULE_LAST_COMPLETED_WINDOW=()
 QUEUE_DELETE_LAST_ADDED=0
 QUEUE_DELETE_LAST_ESTIMATED_RECLAIM=0
 DELETE_QUEUE_INDEX_LOADED=0
@@ -105,7 +97,6 @@ declare -A SEND_SNAPSHOT_CREATETXG_MAP=()
 declare -A SEND_CHECKPOINT_RECLAIM_CACHE=()
 declare -A SEND_PROTECTED_BASENAME_CACHE=()
 declare -A SEND_DESTINATION_DATASETS_BY_SCHEDULE=()
-declare -A SEND_DESTINATION_DATASETS_BY_POOL=()
 declare -A DELETE_QUEUE_BY_SNAPSHOT=()
 declare -A DELETE_QUEUE_BY_CHECKPOINT=()
 declare -A DELETE_QUEUE_COUNTS_BY_POOL=()
@@ -352,17 +343,11 @@ zfsas_log_send_runtime_stamp() {
 }
 
 ops_apply_owner() {
-  local path="$1"
-  chown nobody "$path" >/dev/null 2>&1 || true
-  chgrp users "$path" >/dev/null 2>&1 || true
+  zfsas_safe_runtime_file "$1" && chmod 0600 "$1"
 }
 
 ops_ensure_dir() {
-  local path="$1"
-  mkdir -p "$path" >/dev/null 2>&1 || true
-  chmod 0775 "$path" >/dev/null 2>&1 || true
-  ops_apply_owner "$path"
-  [[ -d "$path" ]]
+  zfsas_private_dir "$1"
 }
 
 ensure_runtime_layout() {
@@ -371,7 +356,8 @@ ensure_runtime_layout() {
   ops_ensure_dir "$OPS_STATUS_DIR" || return 1
   ops_ensure_dir "$PERSISTED_QUEUE_DIR" || return 1
   ops_ensure_dir "$FAILED_SEND_LOGS_DIR" || return 1
-  mkdir -p "$RUNTIME_DIR" "$SEND_WORKER_RUNTIME_DIR" "$SEND_TRANSFER_RUNTIME_DIR" "$DELETE_WORKER_RUNTIME_DIR" "$PREP_LOCKS_DIR" "$JOB_LOCKS_DIR" "$ACTIVE_SEND_DATASETS_DIR" "$SEND_SPACE_RESERVATION_DIR" "$(dirname "$LOG_FILE")" >/dev/null 2>&1 || true
+  zfsas_private_dir "$RUNTIME_DIR" || return 1
+  mkdir -p "$SEND_WORKER_RUNTIME_DIR" "$DELETE_WORKER_RUNTIME_DIR" "$PREP_LOCKS_DIR" "$JOB_LOCKS_DIR" "$ACTIVE_SEND_DATASETS_DIR" "$SEND_SPACE_RESERVATION_DIR" "$(dirname "$LOG_FILE")" >/dev/null 2>&1 || true
   # Only reap clearly stale temp files. Removing every *.tmp.* file at worker startup can
   # delete another process's in-flight job write and corrupt queue items.
   find "$OPS_JOBS_DIR" -maxdepth 1 -type f -name '*.tmp.*' -mmin +60 -exec rm -f {} \; >/dev/null 2>&1 || true
@@ -550,7 +536,7 @@ delete_queue_append_inbox_line() {
   }
   flock -u "$fd" || true
   eval "exec ${fd}>&-"
-  chmod 0660 "$DELETE_QUEUE_INBOX_FILE" >/dev/null 2>&1 || true
+  chmod 0600 "$DELETE_QUEUE_INBOX_FILE" >/dev/null 2>&1 || true
   ops_apply_owner "$DELETE_QUEUE_INBOX_FILE"
   return 0
 }
@@ -732,13 +718,10 @@ load_send_config() {
   SEND_SSH_PORT="$DEFAULT_SEND_SSH_PORT"
   SEND_SSH_USER="$DEFAULT_SEND_SSH_USER"
   SEND_SSH_KEY_PATH=""
-  SEND_SPIPED_LISTEN_HOST="$DEFAULT_SEND_SPIPED_LISTEN_HOST"
-  SEND_SPIPED_PORT="$DEFAULT_SEND_SPIPED_PORT"
   SEND_SPIPED_REMOTE_HOST=""
   SEND_SPIPED_REMOTE_PORT="$DEFAULT_SEND_SPIPED_REMOTE_PORT"
   SEND_SPIPED_KEY_PATH=""
   SEND_JOBS=""
-SEND_SCHEDULE_SPECS="{}"
 
   LOADED_SEND_CONFIG_HASH="$(send_config_hash)"
   [[ -f "$SEND_CONFIG_FILE" ]] || return 0
@@ -752,7 +735,7 @@ SEND_SCHEDULE_SPECS="{}"
       raw="${BASH_REMATCH[2]}"
       value="$(parse_config_value "$raw")"
       case "$key" in
-        SEND_SNAPSHOT_PREFIX|SEND_MAX_PARALLEL|SEND_RATE_LIMIT|SEND_PREP_EXTRA_WORKERS|SEND_KEEP_ALL_FOR_DAYS|SEND_KEEP_DAILY_UNTIL_DAYS|SEND_KEEP_WEEKLY_UNTIL_DAYS|SEND_SSH_HOST|SEND_SSH_PORT|SEND_SSH_USER|SEND_SSH_KEY_PATH|SEND_SPIPED_LISTEN_HOST|SEND_SPIPED_PORT|SEND_SPIPED_REMOTE_HOST|SEND_SPIPED_REMOTE_PORT|SEND_SPIPED_KEY_PATH|SEND_JOBS|SEND_SCHEDULE_SPECS)
+        SEND_SNAPSHOT_PREFIX|SEND_MAX_PARALLEL|SEND_RATE_LIMIT|SEND_PREP_EXTRA_WORKERS|SEND_KEEP_ALL_FOR_DAYS|SEND_KEEP_DAILY_UNTIL_DAYS|SEND_KEEP_WEEKLY_UNTIL_DAYS|SEND_SSH_HOST|SEND_SSH_PORT|SEND_SSH_USER|SEND_SSH_KEY_PATH|SEND_SPIPED_REMOTE_HOST|SEND_SPIPED_REMOTE_PORT|SEND_SPIPED_KEY_PATH|SEND_JOBS)
           printf -v "$key" '%s' "$value"
           ;;
       esac
@@ -775,100 +758,11 @@ prefix_configuration_safe() {
   [[ -n "$auto_prefix" && -n "$SEND_SNAPSHOT_PREFIX" && "$auto_prefix" != "$SEND_SNAPSHOT_PREFIX"* && "$SEND_SNAPSHOT_PREFIX" != "$auto_prefix"* ]]
 }
 
-require_numeric_in_range() {
-  local value="$2"
-  local min="$3"
-  local max="$4"
-
-  [[ "$value" =~ ^[0-9]+$ ]] || return 1
-  (( value >= min && value <= max ))
-}
-
-threshold_to_bytes() {
-  local raw="$1"
-  local number unit multiplier=1
-
-  raw="$(echo "$raw" | tr '[:lower:]' '[:upper:]' | tr -d ' ')"
-  [[ "$raw" =~ ^([0-9]+)([KMGT])B?$ ]] || return 1
-  number="${BASH_REMATCH[1]}"
-  unit="${BASH_REMATCH[2]}"
-
-  case "$unit" in
-    K) multiplier=$((1024)) ;;
-    M) multiplier=$((1024 * 1024)) ;;
-    G) multiplier=$((1024 * 1024 * 1024)) ;;
-    T) multiplier=$((1024 * 1024 * 1024 * 1024)) ;;
-    *) return 1 ;;
-  esac
-
-  echo $(( number * multiplier ))
-}
-
-normalize_send_frequency() {
-  case "$1" in
-    15m|30m|1h) echo "6h" ;;
-    6h|12h|1d|7d) echo "$1" ;;
-    *) echo "" ;;
-  esac
-}
-
-frequency_seconds() {
-  case "$1" in
-    6h) echo 21600 ;;
-    12h) echo 43200 ;;
-    1d) echo 86400 ;;
-    7d) echo 604800 ;;
-    *) echo 0 ;;
-  esac
-}
-
-date_at_epoch() {
-  local epoch="$1"
-  local format="$2"
-  [[ "$format" == +* ]] && format="${format#+}"
-  date +"$format" -d "@$epoch" 2>/dev/null || date -r "$epoch" +"$format"
-}
-
-timezone_offset_seconds() {
-  local epoch="$1"
-  local raw sign hours minutes
-  raw="$(date_at_epoch "$epoch" +%z)"
-  [[ "$raw" =~ ^([+-])([0-9]{2})([0-9]{2})$ ]] || {
-    echo 0
-    return 0
-  }
-  sign="${BASH_REMATCH[1]}"
-  hours="${BASH_REMATCH[2]}"
-  minutes="${BASH_REMATCH[3]}"
-  if [[ "$sign" == "-" ]]; then
-    echo $(( -1 * ((10#$hours * 3600) + (10#$minutes * 60)) ))
-  else
-    echo $(( (10#$hours * 3600) + (10#$minutes * 60) ))
-  fi
-}
-
-frequency_window_key() {
-  local frequency="$1"
-  local now_epoch="$2"
-  local seconds offset local_epoch
-
-  case "$frequency" in
-    6h|12h|1d|7d) ;;
-    *)
-      echo "$now_epoch"
-      return 0
-      ;;
-  esac
-
-  seconds="$(frequency_seconds "$frequency")"
-  (( seconds > 0 )) || {
-    echo "$now_epoch"
-    return 0
-  }
-
-  offset="$(timezone_offset_seconds "$now_epoch")"
-  local_epoch=$(( now_epoch + offset ))
-  echo $(( (local_epoch - (local_epoch % seconds)) - offset ))
+validate_send_retention() {
+  zfsas_decimal_setting SEND_KEEP_ALL_FOR_DAYS 1 36500 &&
+    zfsas_decimal_setting SEND_KEEP_DAILY_UNTIL_DAYS 2 36500 &&
+    zfsas_decimal_setting SEND_KEEP_WEEKLY_UNTIL_DAYS 3 36500 &&
+    (( SEND_KEEP_ALL_FOR_DAYS < SEND_KEEP_DAILY_UNTIL_DAYS && SEND_KEEP_DAILY_UNTIL_DAYS < SEND_KEEP_WEEKLY_UNTIL_DAYS ))
 }
 
 jobs_are_same_pool_overlap() {
@@ -894,32 +788,19 @@ is_valid_snapshot_name() {
   is_valid_snapshot_basename "${snapshot#*@}"
 }
 
-parse_send_transport() {
-  local value="${1:-local}"
-  value="$(trim "$value")"
-  value="${value,,}"
-  [[ -n "$value" ]] || value="local"
-  case "$value" in
-    local|ssh|spiped)
-      printf '%s' "$value"
-      return 0
-      ;;
-  esac
-  return 1
-}
-
 # Mbuffer's rate syntax is deliberately narrow here: a positive byte rate with
 # an optional supported suffix.  "0" disables throttling.
 is_valid_send_rate_limit() {
-  local value="$(trim "${1:-0}")"
+  local value
+  value="$(trim "${1:-0}")" || return 1
   [[ "$value" == "0" ]] && return 0
   [[ "$value" =~ ^[1-9][0-9]*[bBkKmMgG]?$ ]]
 }
 
 build_send_rate_limiter_command() {
   local result_var="$1"
-  local rate_limit="$(trim "${SEND_RATE_LIMIT:-$DEFAULT_SEND_RATE_LIMIT}")"
-  local built_command
+  local rate_limit built_command
+  rate_limit="$(trim "${SEND_RATE_LIMIT:-$DEFAULT_SEND_RATE_LIMIT}")" || return 1
 
   printf -v "$result_var" ''
   [[ -n "$rate_limit" ]] || rate_limit="$DEFAULT_SEND_RATE_LIMIT"
@@ -931,68 +812,41 @@ build_send_rate_limiter_command() {
 }
 
 parse_send_jobs_config() {
-  local raw_jobs pair job_id source dest freq thresh children transport threshold_bytes
-  local -A seen=()
-
+  local rows job_id source dest threshold_bytes children transport
   SCHEDULE_JOB_IDS=()
   SCHEDULE_SOURCE_ROOT=()
   SCHEDULE_DEST_ROOT=()
-  SCHEDULE_FREQUENCY=()
-  SCHEDULE_THRESHOLD_RAW=()
   SCHEDULE_THRESHOLD_BYTES=()
   SCHEDULE_INCLUDE_CHILDREN=()
   SCHEDULE_TRANSPORT=()
   SCHEDULE_PREFIX=()
+  [[ -n "$SEND_JOBS" ]] || return 0
 
-  IFS=';' read -r -a raw_jobs <<<"$SEND_JOBS"
-  for pair in "${raw_jobs[@]}"; do
-    pair="$(trim "$pair")"
-    [[ -n "$pair" ]] || continue
+  # Use the same validated jobs and decimal byte counts as native admission.
+  # Read only complete output. No validated field can contain a tab or newline.
+  rows="$(php -r '
+    require "/usr/local/emhttp/plugins/zfs.snapsync/php/send-helpers.php";
+    $raw = stream_get_contents(STDIN);
+    if ($raw === false) exit(1);
+    foreach (zfsas_send_parse_jobs($raw) as $job) {
+        echo implode("\t", [$job["id"], $job["source"], $job["destination"],
+            zfsas_space_target($job["threshold"])["bytes"], $job["children"], $job["transport"]]), "\n";
+    }
+  ' <<< "$SEND_JOBS")" || return 1
+  [[ -n "$rows" ]] || return 0
 
-    IFS='|' read -r job_id source dest freq thresh children transport <<<"$pair"
-    job_id="$(trim "$job_id")"
-    source="$(trim "$source")"
-    dest="$(trim "$dest")"
-    source="${source%/}"
-    dest="${dest%/}"
-    freq="$(normalize_send_frequency "$(trim "$freq")")"
-    thresh="$(trim "$thresh")"
-    children="$(trim "${children:-0}")"
-    [[ -n "$children" ]] || children="0"
-    transport="$(parse_send_transport "${transport:-local}" 2>/dev/null || true)"
-
-    [[ "$job_id" =~ ^[a-f0-9]{12}$ ]] || continue
-    [[ -n "$source" && -n "$dest" && -n "$freq" && -n "$thresh" ]] || continue
-    [[ "$source" =~ ^[A-Za-z0-9._/:+-]+$ ]] || continue
-    [[ "$dest" =~ ^[A-Za-z0-9._/:+-]+$ ]] || continue
+  while IFS=$'\t' read -r job_id source dest threshold_bytes children transport; do
+    # Draining legacy jobs cannot establish separate remote pool identities.
     [[ "$dest" == */* ]] || continue
-    [[ "$source" != "$dest" ]] || continue
-    [[ -z "${seen[$job_id]:-}" ]] || continue
-    [[ -n "$freq" ]] || continue
-    threshold_bytes="$(threshold_to_bytes "$thresh" 2>/dev/null || true)"
-    [[ "$threshold_bytes" =~ ^[0-9]+$ ]] || continue
-    [[ "$children" == "1" ]] || children="0"
-    [[ -n "$transport" ]] || continue
     jobs_are_same_pool_overlap "$source" "$dest" && continue
-
-    seen[$job_id]=1
     SCHEDULE_JOB_IDS+=("$job_id")
     SCHEDULE_SOURCE_ROOT["$job_id"]="$source"
     SCHEDULE_DEST_ROOT["$job_id"]="$dest"
-    SCHEDULE_FREQUENCY["$job_id"]="$freq"
-    SCHEDULE_THRESHOLD_RAW["$job_id"]="$thresh"
     SCHEDULE_THRESHOLD_BYTES["$job_id"]="$threshold_bytes"
     SCHEDULE_INCLUDE_CHILDREN["$job_id"]="$children"
     SCHEDULE_TRANSPORT["$job_id"]="$transport"
     SCHEDULE_PREFIX["$job_id"]="${SEND_SNAPSHOT_PREFIX}${job_id}-"
-  done
-}
-
-kv_escape() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\"/\\\"}"
-  printf '%s' "$value"
+  done <<< "$rows"
 }
 
 job_load() {
@@ -1020,68 +874,31 @@ job_load() {
   return 0
 }
 
-job_write_unlocked() {
-  local path="$1"
-  local assoc_name="$2"
-  local tmp
-  # shellcheck disable=SC2178
-  local -n job_ref="$assoc_name"
-  local key
-
-  tmp="$(mktemp "${path}.tmp.XXXXXX")" || return 1
-
-  while IFS= read -r key; do
+# Jobs and reservations are keyed records. All readers parse by key, so
+# serialization does not need sorting or a second child/finalizer format.
+emit_job_record() {
+  local -n fields="$1"
+  local key value
+  for key in "${!fields[@]}"; do
     [[ "$key" == __* ]] && continue
-    printf '%s="%s"\n' "$key" "$(kv_escape "${job_ref[$key]}")" >> "$tmp"
-  done < <(printf '%s\n' "${!job_ref[@]}" | sort)
-
-  mv "$tmp" "$path" || {
-    rm -f "$tmp" >/dev/null 2>&1 || true
-    return 1
-  }
-  chmod 0640 "$path" >/dev/null 2>&1 || true
-  ops_apply_owner "$path"
-  return 0
+    [[ "$key" =~ ^[A-Z0-9_]+$ ]] || return 1
+    value="${fields[$key]}"
+    value="${value//$'\n'/ }"
+    value="${value//$'\r'/ }"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s="%s"\n' "$key" "$value" || return 1
+  done
 }
 
-job_write_ordered_unlocked() {
-  local path="$1"
-  local assoc_name="$2"
-  shift 2
-  local tmp key extra_keys=""
-  # shellcheck disable=SC2178
-  local -n job_ref="$assoc_name"
-  local -A emitted=()
-
+job_write_unlocked() {
+  local path="$1" tmp
   tmp="$(mktemp "${path}.tmp.XXXXXX")" || return 1
-
-  for key in "$@"; do
-    [[ "$key" == __* ]] && continue
-    [[ -n "${job_ref[$key]+set}" ]] || continue
-    printf '%s="%s"\n' "$key" "$(kv_escape "${job_ref[$key]}")" >> "$tmp"
-    emitted["$key"]=1
-  done
-
-  for key in "${!job_ref[@]}"; do
-    [[ "$key" == __* ]] && continue
-    [[ -z "${emitted[$key]:-}" ]] || continue
-    extra_keys+="${key}"$'\n'
-  done
-
-  if [[ -n "$extra_keys" ]]; then
-    while IFS= read -r key; do
-      [[ -n "$key" ]] || continue
-      printf '%s="%s"\n' "$key" "$(kv_escape "${job_ref[$key]}")" >> "$tmp"
-    done < <(printf '%s' "$extra_keys" | sort)
-  fi
-
-  mv "$tmp" "$path" || {
-    rm -f "$tmp" >/dev/null 2>&1 || true
+  if ! emit_job_record "$2" > "$tmp" || [[ ! -s "$tmp" ]] ||
+     ! ops_apply_owner "$tmp" || ! mv -fT "$tmp" "$path"; then
+    rm -f "$tmp"
     return 1
-  }
-  chmod 0640 "$path" >/dev/null 2>&1 || true
-  ops_apply_owner "$path"
-  return 0
+  fi
 }
 
 # Shared with PHP. Cancellation tombstones are persistent and checked while publishing.
@@ -1091,34 +908,35 @@ send_job_cancelled() {
   [[ "${control_job[CANCELLED_BY_USER]:-0}" == 1 || -f "$CONFIG_DIR/send-control/cancelled/$run_id" ]]
 }
 
-schedule_paused() {
-  [[ -f "$CONFIG_DIR/send-control/paused/$1" ]]
-}
-
-job_write_guarded() {
-  local writer="$1" path="$2" assoc_name="$3" state_fd rc=1
-  shift 3
+job_write() {
+  local path="$1" assoc_name="$2" state_fd previous_revision rc=1
   local -n write_ref="$assoc_name"
   local -A disk_job=()
   if [[ "${write_ref[JOB_TYPE]:-}" == send && -z "${write_ref[SEND_CONFIG_HASH]:-}" ]]; then write_ref[SEND_CONFIG_HASH]="${LOADED_SEND_CONFIG_HASH:-$(send_config_hash)}"; fi
   mkdir -p "$OPS_ROOT" || return 1
-  exec {state_fd}>"$OPS_ROOT/send-state.lock" || return 1
-  chmod 0660 "$OPS_ROOT/send-state.lock"; ops_apply_owner "$OPS_ROOT/send-state.lock"
+  zfsas_safe_runtime_file "$OPS_ROOT/send-state.lock" || return 1
+  exec {state_fd}>>"$OPS_ROOT/send-state.lock" || return 1
+  chmod 0600 "$OPS_ROOT/send-state.lock"; ops_apply_owner "$OPS_ROOT/send-state.lock"
   flock "$state_fd" || { exec {state_fd}>&-; return 1; }
   if [[ "${write_ref[JOB_TYPE]:-}" != send ]] || ! send_job_cancelled "$assoc_name"; then
     job_load "$path" disk_job || true
-    if [[ "${disk_job[REVISION]:-0}" == "${write_ref[REVISION]:-0}" ]]; then
-      write_ref[REVISION]="$(( ${write_ref[REVISION]:-0} + 1 ))"
-      "$writer" "$path" "$assoc_name" "$@" && rc=0
+    if [[ "${disk_job[REVISION]:-0}" == "${write_ref[REVISION]:-0}" &&
+          ( ! -e "$path" || "${disk_job[JOB_ID]:-}" == "${write_ref[JOB_ID]:-}" ) ]]; then
+      previous_revision="${write_ref[REVISION]:-0}"
+      if [[ "$previous_revision" =~ ^[0-9]{1,18}$ ]]; then
+        write_ref[REVISION]="$(( 10#$previous_revision + 1 ))"
+        if job_write_unlocked "$path" "$assoc_name"; then
+          rc=0
+        else
+          write_ref[REVISION]="$previous_revision"
+        fi
+      fi
     fi
   fi
   flock -u "$state_fd"
   exec {state_fd}>&-
   return "$rc"
 }
-
-job_write() { job_write_guarded job_write_unlocked "$@"; }
-job_write_ordered() { job_write_guarded job_write_ordered_unlocked "$@"; }
 
 # Workers are session leaders. A surviving old process group must be stopped before
 # recovery releases reservations or launches a new attempt. Never signal a reused PID.
@@ -1130,37 +948,38 @@ process_start_time() {
 }
 
 send_group_members() {
-  local group="$1" exclude="${2:-0}"
-  ps -eo pid=,pgid=,stat= | awk -v g="$group" -v e="$exclude" '$2 == g && $1 != e && $3 !~ /^Z/ {print $1}'
+  local group="$1" exclude="${2:-0}" listing
+  # Inside the session leader's exit trap the inspection itself would
+  # otherwise keep the group alive. Run ps outside it, then filter the
+  # captured list, excluding this command substitution and the leader.
+  listing="$(exec setsid ps -eo pid=,pgid=,stat=)" || return 1
+  [[ -n "$listing" ]] || return 1
+  awk -v g="$group" -v e="$exclude" -v observer="$BASHPID" \
+    '$2 == g && $1 != e && $1 != observer && $3 !~ /^Z/ {print $1}' <<< "$listing"
 }
 
 stop_send_process_group() {
-  local group="$1" expected_start="${2:-}" exclude="${3:-0}" pid round
+  local group="$1" expected_start="${2:-}" exclude="${3:-0}" pid round members stat current_group
   [[ "$group" =~ ^[0-9]+$ ]] && (( group > 1 )) || return 0
   if [[ -r "/proc/$group/stat" && -n "$expected_start" ]]; then
     [[ "$(process_start_time "$group")" == "$expected_start" ]] || return 1
   fi
   # Signal members, excluding the worker currently running its EXIT trap.
   for round in {1..30}; do
-    local -a members=()
-    mapfile -t members < <(send_group_members "$group" "$exclude")
-    ((${#members[@]})) || return 0
-    for pid in "${members[@]}"; do
+    members="$(send_group_members "$group" "$exclude")" || return 1
+    [[ -n "$members" ]] || return 0
+    while read -r pid; do
+      # A child can exit between enumeration and signaling.
+      stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || continue
+      read -r _ _ current_group _ <<< "${stat##*) }"
+      [[ "$current_group" == "$group" ]] || continue
       if (( round < 20 )); then kill -TERM "$pid" 2>/dev/null || true
       else kill -KILL "$pid" 2>/dev/null || true; fi
-    done
+    done <<< "$members"
     sleep 0.1
   done
-  [[ -z "$(send_group_members "$group" "$exclude")" ]]
-}
-
-job_set() {
-  local assoc_name="$1"
-  local key="$2"
-  local value="$3"
-  # shellcheck disable=SC2178
-  local -n job_ref="$assoc_name"
-  job_ref["$key"]="$value"
+  members="$(send_group_members "$group" "$exclude")" || return 1
+  [[ -z "$members" ]]
 }
 
 job_get() {
@@ -1187,349 +1006,10 @@ job_state_is_active() {
   esac
 }
 
-job_state_is_success() {
-  case "$1" in
-    complete|skipped) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-job_completes_schedule_window() {
-  local assoc_name="$1"
-  # shellcheck disable=SC2178
-  local -n job_ref="$assoc_name"
-  local explicit action
-
-  explicit="${job_ref[COMPLETES_SCHEDULE_WINDOW]:-}"
-  if [[ -n "$explicit" ]]; then
-    [[ "$explicit" == "1" ]]
-    return
-  fi
-
-  action="${job_ref[JOB_ACTION]:-}"
-  case "$action" in
-    ""|single_send|finalize) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-load_schedule_state() {
-  local line job_id window_key
-
-  SCHEDULE_LAST_COMPLETED_WINDOW=()
-  [[ -f "$SEND_SCHEDULE_STATE_FILE" ]] || return 0
-
-  while IFS='|' read -r job_id window_key || [[ -n "$job_id" ]]; do
-    job_id="$(trim "$job_id")"
-    window_key="$(trim "$window_key")"
-    [[ -n "$job_id" ]] || continue
-    [[ "$window_key" =~ ^[0-9]+$ ]] || continue
-    SCHEDULE_LAST_COMPLETED_WINDOW["$job_id"]="$window_key"
-  done < "$SEND_SCHEDULE_STATE_FILE"
-}
-
-write_schedule_state() {
-  local tmp job_id
-  ops_ensure_dir "$OPS_STATUS_DIR" || return 1
-  tmp="$(mktemp "${SEND_SCHEDULE_STATE_FILE}.tmp.XXXXXX")" || return 1
-
-  while IFS= read -r job_id; do
-    printf '%s|%s\n' "$job_id" "${SCHEDULE_LAST_COMPLETED_WINDOW[$job_id]}" >> "$tmp"
-  done < <(printf '%s\n' "${!SCHEDULE_LAST_COMPLETED_WINDOW[@]}" | sort)
-
-  mv "$tmp" "$SEND_SCHEDULE_STATE_FILE" || {
-    rm -f "$tmp" >/dev/null 2>&1 || true
-    return 1
-  }
-  chmod 0640 "$SEND_SCHEDULE_STATE_FILE" >/dev/null 2>&1 || true
-  ops_apply_owner "$SEND_SCHEDULE_STATE_FILE"
-}
-
-last_completed_schedule_window_key() {
-  local schedule_job_id="$1"
-  printf '%s' "${SCHEDULE_LAST_COMPLETED_WINDOW[$schedule_job_id]:-0}"
-}
-
-record_completed_schedule_window() {
-  local schedule_job_id="$1"
-  local window_key="$2"
-
-  [[ -n "$schedule_job_id" ]] || return 1
-  [[ "$window_key" =~ ^[0-9]+$ ]] || return 1
-
-  local state_fd
-  exec {state_fd}>"$OPS_ROOT/send-state.lock" || return 1
-  flock "$state_fd" || return 1
-  if schedule_paused "$schedule_job_id"; then
-    exec {state_fd}>&-
-    return 1
-  fi
-  load_schedule_state
-  SCHEDULE_LAST_COMPLETED_WINDOW["$schedule_job_id"]="$window_key"
-  write_schedule_state
-  exec {state_fd}>&-
-}
-
-latest_current_window_send_basename_for_dataset() {
-  local schedule_job_id="$1"
-  local dataset="$2"
-  local window_key="$3"
-  local result_basename_var="$4"
-  local result_epoch_var="${5:-}"
-  local snap_name snap_epoch snap_base
-  local prefix
-
-  printf -v "$result_basename_var" ''
-  [[ -n "$result_epoch_var" ]] && printf -v "$result_epoch_var" '0'
-  [[ -n "$dataset" && "$window_key" =~ ^[0-9]+$ ]] || return 1
-  dataset_exists "$dataset" || return 1
-
-  prefix="$(job_prefix_for_schedule "$schedule_job_id")"
-  load_send_dataset_snapshot_cache "$dataset"
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-    (( snap_epoch >= window_key )) || continue
-    snap_base="${snap_name##*@}"
-    send_basename_matches_schedule "$snap_base" "$schedule_job_id" || continue
-    printf -v "$result_basename_var" '%s' "$snap_base"
-    if [[ -n "$result_epoch_var" ]]; then
-      printf -v "$result_epoch_var" '%s' "$snap_epoch"
-    fi
-    return 0
-  done <<< "${SEND_DATASET_SNAPSHOT_LINES_DESC[$dataset]}"
-
-  return 1
-}
-
-dataset_has_snapshot_basename() {
-  local dataset="$1"
-  local basename="$2"
-
-  [[ -n "$dataset" && -n "$basename" ]] || return 1
-  dataset_exists "$dataset" || return 1
-  load_send_dataset_snapshot_cache "$dataset"
-  [[ -n "${SEND_SNAPSHOT_CREATION_MAP["${dataset}@${basename}"]:-}" ]]
-}
-
 source_snapshot_exists_for_basename() {
   local dataset="$1"
   local basename="$2"
   snapshot_exists "${dataset}@${basename}"
-}
-
-find_previous_schedule_checkpoint_basename() {
-  local source_dataset="$1"
-  local current_basename="$2"
-  local schedule_job_id="$3"
-  local result_var="$4"
-  local snap_name snap_epoch snap_base
-  local seen_current=0
-
-  printf -v "$result_var" ''
-  [[ -n "$source_dataset" && -n "$current_basename" && -n "$schedule_job_id" ]] || return 1
-  dataset_exists "$source_dataset" || return 1
-
-  load_send_dataset_snapshot_cache "$source_dataset"
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-    snap_base="${snap_name##*@}"
-    send_basename_matches_schedule "$snap_base" "$schedule_job_id" || continue
-    if [[ "$snap_base" == "$current_basename" ]]; then
-      seen_current=1
-      continue
-    fi
-    (( seen_current == 1 )) || continue
-    printf -v "$result_var" '%s' "$snap_base"
-    return 0
-  done <<< "${SEND_DATASET_SNAPSHOT_LINES_DESC[$source_dataset]}"
-
-  return 1
-}
-
-schedule_can_resume_current_window() {
-  local schedule_job_id="$1"
-  local window_key="$2"
-  local result_basename_var="$3"
-  local result_previous_var="${4:-}"
-  local dest_root source_root include_children current_basename previous_basename=""
-  local source_dataset destination_dataset relative
-
-  printf -v "$result_basename_var" ''
-  [[ -n "$result_previous_var" ]] && printf -v "$result_previous_var" ''
-  [[ "$window_key" =~ ^[0-9]+$ ]] || return 1
-
-  dest_root="${SCHEDULE_DEST_ROOT[$schedule_job_id]:-}"
-  source_root="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]:-}"
-  include_children="${SCHEDULE_INCLUDE_CHILDREN[$schedule_job_id]:-0}"
-  [[ -n "$dest_root" && -n "$source_root" ]] || return 1
-
-  latest_current_window_send_basename_for_dataset "$schedule_job_id" "$dest_root" "$window_key" current_basename || return 1
-  source_snapshot_exists_for_basename "$source_root" "$current_basename" || return 1
-  while IFS= read -r source_dataset; do
-    [[ -n "$source_dataset" ]] || continue
-    if [[ "$source_dataset" == "$source_root" ]]; then
-      destination_dataset="$dest_root"
-    else
-      relative="${source_dataset#"${source_root}"/}"
-      destination_dataset="${dest_root}/${relative}"
-    fi
-
-    if dataset_has_snapshot_basename "$destination_dataset" "$current_basename"; then
-      continue
-    fi
-
-    source_snapshot_exists_for_basename "$source_dataset" "$current_basename" || return 1
-  done < <(list_tree_datasets "$source_root" "$include_children")
-  find_previous_schedule_checkpoint_basename "$source_root" "$current_basename" "$schedule_job_id" previous_basename || true
-
-  printf -v "$result_basename_var" '%s' "$current_basename"
-  if [[ -n "$result_previous_var" ]]; then
-    printf -v "$result_previous_var" '%s' "$previous_basename"
-  fi
-  return 0
-}
-
-enqueue_resume_prepare_job() {
-  local schedule_job_id="$1"
-  local window_key="$2"
-  local requested_epoch="$3"
-  local requested_at="$4"
-  local source_snapshot_basename="$5"
-  local previous_basename="${6:-}"
-  local prep_job_id="${7:-}"
-  local prep_dest_pool="${8:-}"
-  local run_group_id="${9:-}"
-  local job_file
-  local -A job=()
-
-  job[JOB_ID]="send-${schedule_job_id}-${window_key}-resume"
-  job[JOB_TYPE]="send"
-  job[JOB_MODE]="scheduled"
-  job[JOB_ACTION]="prepare"
-  job[STATE]="queued"
-  job[PHASE]="queued"
-  job[REQUESTED_EPOCH]="$requested_epoch"
-  job[REQUESTED_AT]="$requested_at"
-  job[QUEUE_SORT]="$requested_epoch"
-  job[WINDOW_KEY]="$window_key"
-  job[RUN_GROUP_ID]="$run_group_id"
-  job[PREP_JOB_ID]="$prep_job_id"
-  job[PREP_DEST_POOL]="$prep_dest_pool"
-  job[SCHEDULE_JOB_ID]="$schedule_job_id"
-  job[SOURCE_ROOT]="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]}"
-  job[DESTINATION_ROOT]="${SCHEDULE_DEST_ROOT[$schedule_job_id]}"
-  job[INCLUDE_CHILDREN]="${SCHEDULE_INCLUDE_CHILDREN[$schedule_job_id]}"
-  job[SEND_TRANSPORT]="${SCHEDULE_TRANSPORT[$schedule_job_id]:-local}"
-  job[FREQUENCY]="${SCHEDULE_FREQUENCY[$schedule_job_id]}"
-  job[THRESHOLD]="${SCHEDULE_THRESHOLD_RAW[$schedule_job_id]}"
-  job[THRESHOLD_BYTES]="${SCHEDULE_THRESHOLD_BYTES[$schedule_job_id]}"
-  job[SNAPSHOT_PREFIX_BASE]="$SEND_SNAPSHOT_PREFIX"
-  job[SNAPSHOT_PREFIX]="$(job_prefix_for_schedule "$schedule_job_id")"
-  job[SOURCE_SNAPSHOT_NAME]="$source_snapshot_basename"
-  job[SOURCE_SNAPSHOT]="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]}@${source_snapshot_basename}"
-  job[PREVIOUS_SNAPSHOT_NAME]="$previous_basename"
-  job[ATTEMPT_COUNT]="0"
-  job[RETRY_AT]="0"
-  job[LAST_ERROR]=""
-  job[LAST_MESSAGE]="Queued resume."
-  job[WORKER_PID]=""
-  job[PROGRESS_PERCENT]="5"
-  job[MEMBER_COUNT]="0"
-  job[COMPLETES_SCHEDULE_WINDOW]="1"
-  job[RESUME_ONLY]="1"
-
-  job_file="${OPS_JOBS_DIR}/$(printf '%010d-%s.job' "$requested_epoch" "${job[JOB_ID]}")"
-  job_write "$job_file" job
-}
-
-enqueue_pool_prep_job() {
-  local dest_pool="$1"
-  local run_group_id="$2"
-  local requested_epoch="$3"
-  local requested_at="$4"
-  local schedule_ids="$5"
-  local send_transport="${6:-local}"
-  local job_id job_file
-  local -A job=()
-
-  send_transport="${send_transport,,}"
-  [[ -n "$send_transport" ]] || send_transport="local"
-  [[ -n "$dest_pool" && -n "$run_group_id" && -n "$schedule_ids" ]] || return 1
-  job_id="$(pool_prep_job_id_for_group "$dest_pool" "$run_group_id" "$send_transport")"
-  job_file="${OPS_JOBS_DIR}/$(printf '%010d-%s.job' "$requested_epoch" "$job_id")"
-  [[ -f "$job_file" ]] && return 0
-
-  job[JOB_ID]="$job_id"
-  job[JOB_TYPE]="send"
-  job[JOB_MODE]="scheduled"
-  job[JOB_ACTION]="pool_prep"
-  job[STATE]="queued"
-  job[PHASE]="queued"
-  job[REQUESTED_EPOCH]="$requested_epoch"
-  job[REQUESTED_AT]="$requested_at"
-  job[QUEUE_SORT]="$requested_epoch"
-  job[RUN_GROUP_ID]="$run_group_id"
-  job[DESTINATION_POOL]="$dest_pool"
-  job[DESTINATION_ROOT]="$dest_pool"
-  job[SEND_TRANSPORT]="$send_transport"
-  job[SCHEDULE_JOB_IDS]="$schedule_ids"
-  job[ATTEMPT_COUNT]="0"
-  job[RETRY_AT]="0"
-  job[LAST_ERROR]=""
-  job[LAST_MESSAGE]="Queued pool prep."
-  job[WORKER_PID]=""
-  job[PROGRESS_PERCENT]="5"
-  job[COMPLETES_SCHEDULE_WINDOW]="0"
-  job_write "$job_file" job
-}
-
-enqueue_scheduled_prepare_job() {
-  local schedule_job_id="$1"
-  local window_key="$2"
-  local requested_epoch="$3"
-  local requested_at="$4"
-  local prep_job_id="${5:-}"
-  local prep_dest_pool="${6:-}"
-  local run_group_id="${7:-}"
-  local completes_window="${8:-1}"
-  local message="${9:-Queued by schedule.}"
-  local job_file
-  local -A job=()
-
-  job[JOB_ID]="send-${schedule_job_id}-${window_key}"
-  job[JOB_TYPE]="send"
-  job[JOB_MODE]="scheduled"
-  job[JOB_ACTION]="prepare"
-  job[STATE]="queued"
-  job[PHASE]="queued"
-  job[REQUESTED_EPOCH]="$requested_epoch"
-  job[REQUESTED_AT]="$requested_at"
-  job[QUEUE_SORT]="$requested_epoch"
-  job[WINDOW_KEY]="$window_key"
-  job[RUN_GROUP_ID]="$run_group_id"
-  job[PREP_JOB_ID]="$prep_job_id"
-  job[PREP_DEST_POOL]="$prep_dest_pool"
-  job[SCHEDULE_JOB_ID]="$schedule_job_id"
-  job[SOURCE_ROOT]="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]}"
-  job[DESTINATION_ROOT]="${SCHEDULE_DEST_ROOT[$schedule_job_id]}"
-  job[INCLUDE_CHILDREN]="${SCHEDULE_INCLUDE_CHILDREN[$schedule_job_id]}"
-  job[SEND_TRANSPORT]="${SCHEDULE_TRANSPORT[$schedule_job_id]:-local}"
-  job[FREQUENCY]="${SCHEDULE_FREQUENCY[$schedule_job_id]}"
-  job[THRESHOLD]="${SCHEDULE_THRESHOLD_RAW[$schedule_job_id]}"
-  job[THRESHOLD_BYTES]="${SCHEDULE_THRESHOLD_BYTES[$schedule_job_id]}"
-  job[SNAPSHOT_PREFIX_BASE]="$SEND_SNAPSHOT_PREFIX"
-  job[SNAPSHOT_PREFIX]="$(job_prefix_for_schedule "$schedule_job_id")"
-  job[ATTEMPT_COUNT]="0"
-  job[RETRY_AT]="0"
-  job[LAST_ERROR]=""
-  job[LAST_MESSAGE]="$message"
-  job[WORKER_PID]=""
-  job[PROGRESS_PERCENT]="5"
-  job[MEMBER_COUNT]="0"
-  job[COMPLETES_SCHEDULE_WINDOW]="$completes_window"
-
-  job_file="${OPS_JOBS_DIR}/$(printf '%010d-%s.job' "$requested_epoch" "send-${schedule_job_id}-${window_key}")"
-  job_write "$job_file" job
 }
 
 set_job_success_purge_after() {
@@ -1621,16 +1101,16 @@ take_over_job_claim() { with_claim_lock take_over_job_claim_locked "$@"; }
 claim_send_job_path_for_launch() {
   local path="$1"
   local result_job_id_var="$2"
-  local job_id
+  local claimed_id
   local -A launch_job=()
 
   printf -v "$result_job_id_var" ''
   job_load "$path" launch_job || return 1
   legacy_local_send_job launch_job && return 1
-  job_id="$(job_get launch_job JOB_ID)"
-  [[ -n "$job_id" ]] || return 1
-  acquire_job_claim "$job_id" || return 1
-  printf -v "$result_job_id_var" '%s' "$job_id"
+  claimed_id="$(job_get launch_job JOB_ID)"
+  [[ -n "$claimed_id" ]] || return 1
+  acquire_job_claim "$claimed_id" || return 1
+  printf -v "$result_job_id_var" '%s' "$claimed_id"
   return 0
 }
 
@@ -1647,11 +1127,14 @@ job_claim_active() {
     [[ -z "$start" || "$start" == "$(process_start_time "$pid")" ]]
     return
   fi
-  [[ -n "$(send_group_members "$pid")" ]]
+  send_attempt_alive "$pid"
 }
 
 send_attempt_alive() {
-  process_alive "$1" || [[ -n "$(send_group_members "$1")" ]]
+  local members
+  process_alive "$1" && return 0
+  members="$(send_group_members "$1")" || return 0
+  [[ -n "$members" ]]
 }
 
 process_alive() {
@@ -1708,21 +1191,18 @@ send_space_reserved_bytes_for_constraint_locked() {
   printf '%s' "$total"
 }
 
-send_space_effective_avail_after_reservations_locked() {
-  send_space_effective_avail_after_reservations_locked_for_transport "$1" "$2" "$3" "local"
-}
-
 send_space_effective_avail_after_reservations_locked_for_transport() {
   local capacity_dataset="$1"
   local exclude_job_id="$2"
   local result_var="$3"
   local transport="${4:-local}"
-  local token base reserved adjusted best_value=""
+  local token base reserved adjusted constraints best_value=""
 
   transport="${transport,,}"
   [[ -n "$transport" ]] || transport="local"
+  constraints="$(emit_dataset_capacity_constraints_for_transport "$capacity_dataset" "$transport")" || return 1
   while IFS=$'\t' read -r token base; do
-    [[ -n "$token" && "$base" =~ ^[0-9]+$ ]] || continue
+    [[ -n "$token" && "$base" =~ ^[0-9]+$ ]] || return 1
     reserved="$(send_space_reserved_bytes_for_constraint_locked "$token" "$exclude_job_id")"
     [[ "$reserved" =~ ^[0-9]+$ ]] || reserved=0
     adjusted=$(( base - reserved ))
@@ -1730,14 +1210,10 @@ send_space_effective_avail_after_reservations_locked_for_transport() {
     if [[ -z "$best_value" ]] || (( adjusted < best_value )); then
       best_value="$adjusted"
     fi
-  done < <(emit_dataset_capacity_constraints_for_transport "$capacity_dataset" "$transport")
+  done <<< "$constraints"
 
   printf -v "$result_var" '%s' "$best_value"
   [[ -n "$best_value" ]]
-}
-
-acquire_send_space_reservation() {
-  acquire_send_space_reservation_for_transport "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "local"
 }
 
 acquire_send_space_reservation_for_transport() {
@@ -1770,7 +1246,11 @@ acquire_send_space_reservation_for_transport() {
   }
 
   cleanup_stale_send_space_reservations_locked
-  if send_space_effective_avail_after_reservations_locked_for_transport "$capacity_dataset" "$job_id" available "$transport" && (( available >= needed )); then
+  if ! send_space_effective_avail_after_reservations_locked_for_transport "$capacity_dataset" "$job_id" available "$transport"; then
+    exec {fd}>&-
+    return 1
+  fi
+  if (( available >= needed )); then
     reservation_file="$(send_space_reservation_file_for_job "$job_id")"
     reservation[JOB_ID]="$job_id"
     reservation[PID]="$pid"
@@ -1795,7 +1275,7 @@ acquire_send_space_reservation_for_transport() {
 
   flock -u "$fd" || true
   eval "exec ${fd}>&-"
-  printf -v "$available_var" '%s' "${available:-0}"
+  printf -v "$available_var" '%s' "$available"
   printf -v "$needed_var" '%s' "$needed"
   return 1
 }
@@ -1871,11 +1351,6 @@ adopt_send_space_reservation_for_job() {
   return 0
 }
 
-send_transfer_slot_dir() {
-  local slot="$1"
-  printf '%s/slot-%s.lockdir' "$SEND_TRANSFER_RUNTIME_DIR" "$slot"
-}
-
 send_space_buffer_bytes() {
   local required_bytes="$1"
   local max_buffer=$((10 * 1024 * 1024 * 1024))
@@ -1892,80 +1367,9 @@ send_space_buffer_bytes() {
   printf '%s' "$buffer"
 }
 
-cleanup_stale_send_transfer_slots_locked() {
-  local dir pid_file pid
-  mkdir -p "$SEND_TRANSFER_RUNTIME_DIR" >/dev/null 2>&1 || true
-  for dir in "$SEND_TRANSFER_RUNTIME_DIR"/slot-*.lockdir; do
-    [[ -d "$dir" ]] || continue
-    pid_file="${dir}/pid"
-    pid="$(sed -n '1p' "$pid_file" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && ! send_attempt_alive "$pid"; then
-      rm -rf "$dir" >/dev/null 2>&1 || true
-    fi
-  done
-}
-
-acquire_send_transfer_slot_locked() {
-  local job_id="$1"
-  local pid="$2"
-  local result_var="$3"
-  local max_parallel slot lock_dir existing_pid
-
-  printf -v "$result_var" ''
-  [[ -n "$job_id" && "$pid" =~ ^[0-9]+$ ]] || return 1
-  max_parallel="$SEND_MAX_PARALLEL"
-  [[ "$max_parallel" =~ ^[0-9]+$ ]] || max_parallel="$DEFAULT_SEND_MAX_PARALLEL"
-  (( max_parallel >= 1 )) || max_parallel=1
-  mkdir -p "$SEND_TRANSFER_RUNTIME_DIR" >/dev/null 2>&1 || return 1
-
-  for ((slot = 1; slot <= max_parallel; slot++)); do
-    lock_dir="$(send_transfer_slot_dir "$slot")"
-    if mkdir "$lock_dir" 2>/dev/null; then
-      printf '%s\n' "$pid" > "${lock_dir}/pid" 2>/dev/null || true
-      printf '%s\n' "$job_id" > "${lock_dir}/job_id" 2>/dev/null || true
-      printf -v "$result_var" '%s' "$lock_dir"
-      return 0
-    fi
-
-    existing_pid="$(sed -n '1p' "${lock_dir}/pid" 2>/dev/null || true)"
-    if [[ -n "$existing_pid" ]] && ! send_attempt_alive "$existing_pid"; then
-      rm -rf "$lock_dir" >/dev/null 2>&1 || true
-      if mkdir "$lock_dir" 2>/dev/null; then
-        printf '%s\n' "$pid" > "${lock_dir}/pid" 2>/dev/null || true
-        printf '%s\n' "$job_id" > "${lock_dir}/job_id" 2>/dev/null || true
-        printf -v "$result_var" '%s' "$lock_dir"
-        return 0
-      fi
-    fi
-  done
-
-  return 1
-}
-
-release_send_transfer_slot_locked() {
-  local lock_dir="$1"
-  [[ -n "$lock_dir" ]] || return 0
-  case "$lock_dir" in
-    "$SEND_TRANSFER_RUNTIME_DIR"/slot-*.lockdir)
-      [[ "$(cat "$lock_dir/pid" 2>/dev/null)" == "$$" ]] || return 0
-      rm -rf "$lock_dir" >/dev/null 2>&1 || true
-      ;;
-  esac
-}
-
 send_worker_lock_count() {
   cleanup_stale_send_worker_locks worker
   find "$SEND_WORKER_RUNTIME_DIR" -maxdepth 1 -mindepth 1 -type d -name 'worker-*.lockdir' 2>/dev/null | wc -l | tr -d ' '
-}
-
-send_worker_slot_available() {
-  local count max_workers="${1:-}"
-  count="$(send_worker_lock_count)"
-  [[ "$count" =~ ^[0-9]+$ ]] || count=0
-  [[ -n "$max_workers" ]] || max_workers="$SEND_MAX_PARALLEL"
-  [[ "$max_workers" =~ ^[0-9]+$ ]] || max_workers="$DEFAULT_SEND_MAX_PARALLEL"
-  (( max_workers >= 1 )) || max_workers=1
-  (( count < max_workers ))
 }
 
 send_worker_role_slot_available() {
@@ -2321,7 +1725,6 @@ clear_send_cleanup_caches() {
   SEND_SNAPSHOT_CREATETXG_MAP=()
   SEND_CHECKPOINT_RECLAIM_CACHE=()
   SEND_DESTINATION_DATASETS_BY_SCHEDULE=()
-  SEND_DESTINATION_DATASETS_BY_POOL=()
   SEND_EPOCH_DAY_KEY_CACHE=()
   SEND_EPOCH_WEEK_KEY_CACHE=()
   reset_send_protected_basename_cache
@@ -2505,163 +1908,59 @@ send_retention_keep_weekly_until_seconds() {
   printf '%s' $(( SEND_KEEP_WEEKLY_UNTIL_DAYS * 86400 ))
 }
 
-get_pool_freeing() {
-  get_pool_freeing_for_transport "$1" "local"
-}
-
-get_pool_freeing_for_transport() {
-  local pool="$1"
-  local transport="${2:-local}"
-  local value command
-
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  case "$transport" in
-    local)
-      value="$(zpool get -H -o value freeing "$pool" 2>/dev/null || true)"
-      ;;
-    ssh)
-      build_ssh_zfs_command "zpool get -H -o value freeing $(shell_quote_word "$pool") 2>/dev/null" command || value=""
-      [[ -n "${command:-}" ]] && value="$(eval "$command" 2>/dev/null || true)"
-      ;;
-    *)
-      value=""
-      ;;
+# These arguments are fixed by the callers below. Preserve the command status
+# even when a failed local or remote read printed a plausible number.
+read_capacity_property() {
+  local dataset="$1" transport="$2" property="$3" command value
+  local -a query
+  case "$property" in
+    freeing) query=(zpool get -H -p -o value freeing) ;;
+    avail) query=(zfs list -H -p -o avail) ;;
+    quota|used|refquota|referenced) query=(zfs get -H -p -o value "$property") ;;
+    *) return 1 ;;
   esac
-  [[ "$value" =~ ^[0-9]+$ ]] || value=0
+  case "$transport" in
+    local) value="$("${query[@]}" "$dataset" 2>/dev/null)" || return 1 ;;
+    ssh)
+      build_ssh_zfs_command "${query[*]} $(shell_quote_word "$dataset") 2>/dev/null" command || return 1
+      value="$(eval "$command" 2>/dev/null)" || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  if [[ "$property" == quota || "$property" == refquota ]]; then
+    [[ "$value" != - && "$value" != none ]] || value=0
+  fi
+  [[ "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
   printf '%s' "$value"
 }
 
-get_pool_effective_avail() {
-  get_pool_effective_avail_for_transport "$1" "local"
-}
-
-get_pool_effective_avail_for_transport() {
-  local pool="$1"
-  local transport="${2:-local}"
-  local avail freeing command
-
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  case "$transport" in
-    local)
-      avail="$(zfs list -H -p -o avail "$pool" 2>/dev/null || true)"
-      ;;
-    ssh)
-      build_ssh_zfs_command "zfs list -H -p -o avail $(shell_quote_word "$pool") 2>/dev/null" command || avail=""
-      [[ -n "${command:-}" ]] && avail="$(eval "$command" 2>/dev/null || true)"
-      ;;
-    *)
-      avail=""
-      ;;
-  esac
-  [[ "$avail" =~ ^[0-9]+$ ]] || {
-    echo ""
-    return 1
-  }
-
-  freeing="$(get_pool_freeing_for_transport "$pool" "$transport")"
-  echo $(( avail + freeing ))
-}
-
-emit_dataset_capacity_constraints() {
-  emit_dataset_capacity_constraints_for_transport "$1" "local"
+get_pool_freeing_for_transport() {
+  read_capacity_property "$1" "${2:-local}" freeing
 }
 
 emit_dataset_capacity_constraints_for_transport() {
-  local dataset="$1"
-  local transport="${2:-local}"
-  local pool="${dataset%%/*}"
-  local pool_effective current quota_headroom refquota_headroom
-
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  pool_effective="$(get_pool_effective_avail_for_transport "$pool" "$transport")"
-  [[ "$pool_effective" =~ ^[0-9]+$ ]] && printf 'pool:%s\t%s\n' "$pool" "$pool_effective"
-
+  local dataset="$1" transport="${2:-local}" pool="${1%%/*}"
+  local current avail freeing limit used constraints
+  avail="$(read_capacity_property "$pool" "$transport" avail)" || return 1
+  freeing="$(get_pool_freeing_for_transport "$pool" "$transport")" || return 1
+  printf -v constraints 'pool:%s\t%s\n' "$pool" "$((avail + freeing))"
   current="$dataset"
   while :; do
-    quota_headroom="$(get_dataset_quota_headroom_for_transport "$current" "$transport" || true)"
-    [[ "$quota_headroom" =~ ^[0-9]+$ ]] && printf 'quota:%s\t%s\n' "$current" "$quota_headroom"
-
+    limit="$(read_capacity_property "$current" "$transport" quota)" || return 1
+    if (( limit > 0 )); then
+      # A quota includes descendants and snapshots. usedbydataset omits both.
+      used="$(read_capacity_property "$current" "$transport" used)" || return 1
+      printf -v constraints '%squota:%s\t%s\n' "$constraints" "$current" "$((limit > used ? limit - used : 0))"
+    fi
     [[ "$current" == "$pool" ]] && break
     current="${current%/*}"
   done
-
-  refquota_headroom="$(get_dataset_refquota_headroom_for_transport "$dataset" "$transport" || true)"
-  [[ "$refquota_headroom" =~ ^[0-9]+$ ]] && printf 'refquota:%s\t%s\n' "$dataset" "$refquota_headroom"
-}
-
-get_dataset_quota_headroom() {
-  get_dataset_quota_headroom_for_transport "$1" "local"
-}
-
-get_dataset_quota_headroom_for_transport() {
-  local dataset="$1"
-  local transport="${2:-local}"
-  local quota_limit quota_used command
-
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  case "$transport" in
-    local)
-      quota_limit="$(zfs get -H -p -o value quota "$dataset" 2>/dev/null || true)"
-      quota_used="$(zfs get -H -p -o value usedbydataset "$dataset" 2>/dev/null || true)"
-      ;;
-    ssh)
-      build_ssh_zfs_command "zfs get -H -p -o value quota $(shell_quote_word "$dataset") 2>/dev/null" command || quota_limit=""
-      [[ -n "${command:-}" ]] && quota_limit="$(eval "$command" 2>/dev/null || true)"
-      build_ssh_zfs_command "zfs get -H -p -o value usedbydataset $(shell_quote_word "$dataset") 2>/dev/null" command || quota_used=""
-      [[ -n "${command:-}" ]] && quota_used="$(eval "$command" 2>/dev/null || true)"
-      ;;
-    *)
-      quota_limit=""
-      quota_used=""
-      ;;
-  esac
-  [[ "$quota_limit" =~ ^[1-9][0-9]*$ && "$quota_used" =~ ^[0-9]+$ ]] || return 1
-
-  if (( quota_limit <= quota_used )); then
-    echo 0
-  else
-    echo $(( quota_limit - quota_used ))
+  limit="$(read_capacity_property "$dataset" "$transport" refquota)" || return 1
+  if (( limit > 0 )); then
+    used="$(read_capacity_property "$dataset" "$transport" referenced)" || return 1
+    printf -v constraints '%srefquota:%s\t%s\n' "$constraints" "$dataset" "$((limit > used ? limit - used : 0))"
   fi
-}
-
-get_dataset_refquota_headroom() {
-  get_dataset_refquota_headroom_for_transport "$1" "local"
-}
-
-get_dataset_refquota_headroom_for_transport() {
-  local dataset="$1"
-  local transport="${2:-local}"
-  local refquota_limit refquota_used command
-
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  case "$transport" in
-    local)
-      refquota_limit="$(zfs get -H -p -o value refquota "$dataset" 2>/dev/null || true)"
-      refquota_used="$(zfs get -H -p -o value referenced "$dataset" 2>/dev/null || true)"
-      ;;
-    ssh)
-      build_ssh_zfs_command "zfs get -H -p -o value refquota $(shell_quote_word "$dataset") 2>/dev/null" command || refquota_limit=""
-      [[ -n "${command:-}" ]] && refquota_limit="$(eval "$command" 2>/dev/null || true)"
-      build_ssh_zfs_command "zfs get -H -p -o value referenced $(shell_quote_word "$dataset") 2>/dev/null" command || refquota_used=""
-      [[ -n "${command:-}" ]] && refquota_used="$(eval "$command" 2>/dev/null || true)"
-      ;;
-    *)
-      refquota_limit=""
-      refquota_used=""
-      ;;
-  esac
-  [[ "$refquota_limit" =~ ^[1-9][0-9]*$ && "$refquota_used" =~ ^[0-9]+$ ]] || return 1
-
-  if (( refquota_limit <= refquota_used )); then
-    echo 0
-  else
-    echo $(( refquota_limit - refquota_used ))
-  fi
+  printf '%s' "$constraints"
 }
 
 get_dataset_active_constraints() {
@@ -2669,12 +1968,12 @@ get_dataset_active_constraints() {
   local delta_map_name="$2"
   local effective_var_name="$3"
   local active_constraints_var_name="$4"
-  local token base adjusted best_value=""
+  local token base adjusted constraints best_value="" transport="${5:-local}"
   local -n delta_ref="$delta_map_name"
   local -n active_constraints_ref="$active_constraints_var_name"
 
   active_constraints_ref=()
-
+  constraints="$(emit_dataset_capacity_constraints_for_transport "$dataset" "$transport")" || return 1
   while IFS=$'\t' read -r token base; do
     [[ -n "$token" && "$base" =~ ^[0-9]+$ ]] || continue
     adjusted=$(( base + ${delta_ref[$token]:-0} ))
@@ -2686,7 +1985,7 @@ get_dataset_active_constraints() {
     elif (( adjusted == best_value )); then
       active_constraints_ref+=("$token")
     fi
-  done < <(emit_dataset_capacity_constraints "$dataset")
+  done <<< "$constraints"
 
   [[ -n "$best_value" ]] || {
     printf -v "$effective_var_name" ''
@@ -2695,10 +1994,6 @@ get_dataset_active_constraints() {
 
   printf -v "$effective_var_name" '%s' "$best_value"
   return 0
-}
-
-nearest_existing_dataset_ancestor() {
-  nearest_existing_dataset_ancestor_for_transport "$1" "local"
 }
 
 nearest_existing_dataset_ancestor_for_transport() {
@@ -2732,37 +2027,6 @@ nearest_existing_dataset_ancestor_for_transport() {
   done
 
   return 1
-}
-
-constraints_are_pool_only() {
-  local constraints_name="$1"
-  local -n constraints_ref="$constraints_name"
-  local constraint
-
-  (( ${#constraints_ref[@]} > 0 )) || return 1
-  for constraint in "${constraints_ref[@]}"; do
-    [[ "$constraint" == pool:* ]] || return 1
-  done
-  return 0
-}
-
-should_wait_for_post_delete_recheck() {
-  local dataset="$1"
-  local constraints_name="$2"
-  local after_effective="$3"
-  local before_effective="$4"
-  local pool freeing
-
-  (( POST_DELETE_RECHECK_WAIT_SECONDS > 0 )) || return 1
-  constraints_are_pool_only "$constraints_name" || return 0
-
-  pool="${dataset%%/*}"
-  freeing="$(get_pool_freeing "$pool")"
-  if [[ "$freeing" =~ ^[0-9]+$ ]]; then
-    (( freeing > 0 )) && return 1
-    (( after_effective != before_effective )) && return 1
-  fi
-  return 0
 }
 
 dataset_is_within_scope() {
@@ -2809,19 +2073,6 @@ candidate_affects_any_constraint() {
     fi
   done
   return 1
-}
-
-format_constraint_list() {
-  local constraints_name="$1"
-  local -n constraints_ref="$constraints_name"
-  local joined=""
-  local constraint
-
-  for constraint in "${constraints_ref[@]}"; do
-    [[ -n "$joined" ]] && joined+=", "
-    joined+="$constraint"
-  done
-  printf '%s' "$joined"
 }
 
 dd_status_progress_supported() {
@@ -2893,7 +2144,7 @@ send_transport_for_current_job() {
   return 1
 }
 
-is_valid_ssh_host() {
+is_valid_transport_host() {
   [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]]
 }
 
@@ -2901,32 +2152,8 @@ is_valid_ssh_user() {
   [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
 }
 
-is_valid_ssh_port() {
-  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 ))
-}
-
-is_valid_ssh_key_path() {
+is_valid_transport_key_path() {
   local key_path="$1"
-  [[ -z "$key_path" ]] && return 0
-  [[ "$key_path" == /* ]] || return 1
-  [[ "$key_path" != *$'\n'* && "$key_path" != *$'\r'* ]]
-}
-
-is_valid_spiped_listen_host() {
-  [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]]
-}
-
-is_valid_spiped_remote_host() {
-  [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]]
-}
-
-is_valid_spiped_port() {
-  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 ))
-}
-
-is_valid_spiped_key_path() {
-  local key_path="$1"
-  [[ -n "$key_path" ]] || return 1
   [[ "$key_path" == /* ]] || return 1
   [[ "$key_path" != *$'\n'* && "$key_path" != *$'\r'* ]]
 }
@@ -2947,16 +2174,13 @@ build_ssh_zfs_command() {
 
   printf -v "$result_var" ''
   [[ -n "$remote_zfs_command" ]] || return 1
-  [[ -n "$ssh_host" ]] || return 1
-  is_valid_ssh_host "$ssh_host" || return 1
+  is_valid_transport_host "$ssh_host" || return 1
   is_valid_ssh_user "$ssh_user" || return 1
-  is_valid_ssh_port "$ssh_port" || return 1
-  if [[ -n "$ssh_key_path" ]]; then
-    is_valid_ssh_key_path "$ssh_key_path" || return 1
-  fi
+  zfsas_decimal_setting ssh_port 1 65535 || return 1
 
   ssh_parts+=(-p "$ssh_port")
   if [[ -n "$ssh_key_path" ]]; then
+    is_valid_transport_key_path "$ssh_key_path" || return 1
     ssh_parts+=(-i "$ssh_key_path")
   fi
   remote_target="${ssh_user}@${ssh_host}"
@@ -2983,25 +2207,6 @@ build_ssh_receive_command() {
   build_ssh_zfs_command "$remote_receive" "$result_var"
 }
 
-build_spiped_receive_command() {
-  local destination="$1"
-  local result_var="$2"
-  local listen_host="${SEND_SPIPED_LISTEN_HOST:-$DEFAULT_SEND_SPIPED_LISTEN_HOST}"
-  local listen_port="${SEND_SPIPED_PORT:-$DEFAULT_SEND_SPIPED_PORT}"
-  local key_path="$SEND_SPIPED_KEY_PATH"
-  local listen_addr built_command
-
-  printf -v "$result_var" ''
-  is_valid_dataset_name "$destination" || return 1
-  is_valid_spiped_listen_host "$listen_host" || return 1
-  is_valid_spiped_port "$listen_port" || return 1
-  is_valid_spiped_key_path "$key_path" || return 1
-
-  listen_addr="${listen_host}:${listen_port}"
-  built_command="spiped -d -s '$(shell_quote_word "$listen_addr")' -k $(shell_quote_word "$key_path") | zfs receive -s -u -o readonly=on -- $(shell_quote_word "$destination")"
-  printf -v "$result_var" '%s' "$built_command"
-}
-
 spiped_sender_settings_ready() {
   local message_var="${1:-}"
   local remote_host="$SEND_SPIPED_REMOTE_HOST"
@@ -3013,11 +2218,11 @@ spiped_sender_settings_ready() {
     [[ -n "$message_var" ]] && printf -v "$message_var" 'spiped remote host is required'
     return 1
   fi
-  if ! is_valid_spiped_remote_host "$remote_host"; then
+  if ! is_valid_transport_host "$remote_host"; then
     [[ -n "$message_var" ]] && printf -v "$message_var" 'spiped remote host is invalid'
     return 1
   fi
-  if ! is_valid_spiped_port "$remote_port"; then
+  if ! zfsas_decimal_setting remote_port 1 65535; then
     [[ -n "$message_var" ]] && printf -v "$message_var" 'spiped remote port is invalid'
     return 1
   fi
@@ -3025,26 +2230,11 @@ spiped_sender_settings_ready() {
     [[ -n "$message_var" ]] && printf -v "$message_var" 'spiped key path is required'
     return 1
   fi
-  if ! is_valid_spiped_key_path "$key_path"; then
+  if ! is_valid_transport_key_path "$key_path"; then
     [[ -n "$message_var" ]] && printf -v "$message_var" 'spiped key path is invalid'
     return 1
   fi
   return 0
-}
-
-build_spipe_send_command() {
-  local result_var="$1"
-  local remote_host="$SEND_SPIPED_REMOTE_HOST"
-  local remote_port="${SEND_SPIPED_REMOTE_PORT:-$DEFAULT_SEND_SPIPED_REMOTE_PORT}"
-  local key_path="$SEND_SPIPED_KEY_PATH"
-  local remote_addr built_command
-
-  printf -v "$result_var" ''
-  spiped_sender_settings_ready || return 1
-
-  remote_addr="${remote_host}:${remote_port}"
-  built_command="spipe -t $(shell_quote_word "$remote_addr") -k $(shell_quote_word "$key_path")"
-  printf -v "$result_var" '%s' "$built_command"
 }
 
 ssh_dataset_exists() {
@@ -3610,82 +2800,6 @@ send_destination_actionable() {
   return 0
 }
 
-send_destination_actionable_for_schedule_transport() {
-  local destination="$1"
-  local transport="${2:-local}"
-  local message_var="${3:-}"
-  local pool parent command
-
-  [[ -n "$message_var" ]] && printf -v "$message_var" ''
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-
-  case "$transport" in
-    local)
-      send_destination_actionable "$destination" "$message_var"
-      ;;
-    ssh)
-      if ! is_valid_dataset_name "$destination"; then
-        [[ -n "$message_var" ]] && printf -v "$message_var" "destination dataset '${destination}' is invalid"
-        return 1
-      fi
-      pool="${destination%%/*}"
-      parent="${destination%/*}"
-      if [[ "$parent" != "$pool" ]]; then
-        build_ssh_zfs_command "zfs list -H -o name -- $(shell_quote_word "$pool") >/dev/null && { zfs list -H -o name -- $(shell_quote_word "$parent") >/dev/null || zfs create -p -- $(shell_quote_word "$parent"); }" command || {
-          [[ -n "$message_var" ]] && printf -v "$message_var" "SSH receiver settings are incomplete or invalid"
-          return 1
-        }
-      else
-        build_ssh_zfs_command "zfs list -H -o name -- $(shell_quote_word "$pool") >/dev/null" command || {
-          [[ -n "$message_var" ]] && printf -v "$message_var" "SSH receiver settings are incomplete or invalid"
-          return 1
-        }
-      fi
-      eval "$command" >/dev/null 2>&1 || {
-        [[ -n "$message_var" ]] && printf -v "$message_var" "remote destination pool/parent '${parent}' is not ready over SSH"
-        return 1
-      }
-      return 0
-      ;;
-    spiped)
-      if ! spiped_sender_settings_ready "$message_var"; then
-        return 1
-      fi
-      [[ -n "$message_var" ]] && printf -v "$message_var" "spiped receiver readiness is not implemented yet"
-      return 1
-      ;;
-    *)
-      [[ -n "$message_var" ]] && printf -v "$message_var" "unknown send transport '${transport}'"
-      return 1
-      ;;
-  esac
-}
-
-function scheduled_send_job_zfs_actionable() {
-  local schedule_job_id="$1"
-  local message_var="${2:-}"
-  local source_root include_children dest_root send_transport source_message dest_message
-
-  if [[ -n "$message_var" ]]; then
-    printf -v "$message_var" ''
-  fi
-  source_root="${SCHEDULE_SOURCE_ROOT[$schedule_job_id]:-}"
-  include_children="${SCHEDULE_INCLUDE_CHILDREN[$schedule_job_id]:-0}"
-  dest_root="${SCHEDULE_DEST_ROOT[$schedule_job_id]:-}"
-  send_transport="${SCHEDULE_TRANSPORT[$schedule_job_id]:-local}"
-
-  if ! zfs_dataset_tree_actionable "$source_root" "$include_children" source_message; then
-    [[ -n "$message_var" ]] && printf -v "$message_var" "%s" "$source_message"
-    return 1
-  fi
-  if ! send_destination_actionable_for_schedule_transport "$dest_root" "$send_transport" dest_message; then
-    [[ -n "$message_var" ]] && printf -v "$message_var" "%s" "$dest_message"
-    return 1
-  fi
-  return 0
-}
-
 # A frozen preparation manifest prevents positional child IDs from acquiring new
 # meaning after a crash or a recursive dataset-tree change. All evidence is RAM.
 # The intent exists before snapshot creation. It records membership and dataset
@@ -3810,76 +2924,6 @@ ensure_destination_parent_exists() {
   fi
 }
 
-ensure_destination_path_exists() {
-  local dest="$1"
-  if dataset_exists "$dest"; then
-    return 0
-  fi
-  ensure_destination_parent_exists "$dest" || return 1
-  dataset_exists "$dest" || zfs create -p "$dest"
-}
-
-find_latest_common_basename_for_member() {
-  local source_dataset="$1"
-  local dest_dataset="$2"
-  local prefix="$3"
-  local result_name_var="$4"
-  local source_inventory dest_inventory snap_name snap_epoch snap_base
-  local source_count dest_count
-  local -A dest_basenames=()
-
-  printf -v "$result_name_var" ''
-  dataset_exists "$dest_dataset" || return 0
-
-  source_inventory="$(zfs list -H -p -t snapshot -o name,creation -d 1 "$source_dataset" 2>/dev/null | grep -F "@${prefix}" | sort -t $'\t' -k2,2n || true)"
-  dest_inventory="$(zfs list -H -p -t snapshot -o name,creation -d 1 "$dest_dataset" 2>/dev/null | grep -F "@${prefix}" | sort -t $'\t' -k2,2n || true)"
-  source_count="$(printf '%s\n' "$source_inventory" | awk 'NF { c++ } END { print c+0 }')"
-  dest_count="$(printf '%s\n' "$dest_inventory" | awk 'NF { c++ } END { print c+0 }')"
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-    dest_basenames["${snap_name##*@}"]="$snap_epoch"
-  done <<< "$dest_inventory"
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-    snap_base="${snap_name##*@}"
-    if [[ -n "${dest_basenames[$snap_base]:-}" ]] && snapshots_have_same_guid "$snap_name" "${dest_dataset}@${snap_base}" "${transport:-local}"; then
-      printf -v "$result_name_var" '%s' "$snap_base"
-    fi
-  done <<< "$source_inventory"
-}
-
-find_latest_common_snapshot_for_target() {
-  local source_dataset="$1"
-  local dest_dataset="$2"
-  local target_basename="$3"
-  local result_var="$4"
-  local snap_name snap_epoch snap_base latest_common=""
-  local -A dest_map=()
-
-  printf -v "$result_var" ''
-  dataset_exists "$dest_dataset" || return 0
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" ]] || continue
-    dest_map["${snap_name##*@}"]=1
-  done < <(zfs list -H -p -s creation -t snapshot -o name,creation -d 1 "$dest_dataset" 2>/dev/null || true)
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" ]] || continue
-    snap_base="${snap_name##*@}"
-    if [[ -n "${dest_map[$snap_base]:-}" ]] && snapshots_have_same_guid "$snap_name" "${dest_dataset}@${snap_base}" "${transport:-local}"; then
-      latest_common="$snap_base"
-    fi
-    if [[ "$snap_base" == "$target_basename" ]]; then
-      break
-    fi
-  done < <(zfs list -H -p -s creation -t snapshot -o name,creation -d 1 "$source_dataset" 2>/dev/null || true)
-
-  printf -v "$result_var" '%s' "$latest_common"
-}
-
 find_latest_common_basename_for_member_transport() {
   local source_dataset="$1"
   local dest_dataset="$2"
@@ -3887,7 +2931,6 @@ find_latest_common_basename_for_member_transport() {
   local result_name_var="$4"
   local transport="${5:-local}"
   local source_inventory dest_inventory snap_name snap_epoch snap_base
-  local source_count dest_count
   local -A dest_basenames=()
 
   printf -v "$result_name_var" ''
@@ -3899,8 +2942,6 @@ find_latest_common_basename_for_member_transport() {
     dest_inventory="$(zfs list -H -p -t snapshot -o name,creation -d 1 "$dest_dataset" 2>/dev/null | grep -F "@${prefix}" | sort -t $'\t' -k2,2n || true)"
   fi
   source_inventory="$(zfs list -H -p -t snapshot -o name,creation -d 1 "$source_dataset" 2>/dev/null | grep -F "@${prefix}" | sort -t $'\t' -k2,2n || true)"
-  source_count="$(printf '%s\n' "$source_inventory" | awk 'NF { c++ } END { print c+0 }')"
-  dest_count="$(printf '%s\n' "$dest_inventory" | awk 'NF { c++ } END { print c+0 }')"
 
   while IFS=$'\t' read -r snap_name snap_epoch; do
     [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
@@ -3958,26 +2999,6 @@ job_list_basenames_for_root() {
   local root_dataset="$1"
   local prefix="$2"
   zfs list -H -p -r -t snapshot -o name,creation "$root_dataset" 2>/dev/null | grep -F "@${prefix}" || true
-}
-
-queue_safe_token() {
-  local value="$1"
-  value="$(printf '%s' "$value" | tr -c 'A-Za-z0-9._-' '_')"
-  [[ -n "$value" ]] || value="unknown"
-  printf '%s' "$value"
-}
-
-pool_prep_job_id_for_group() {
-  local pool="$1"
-  local run_group="$2"
-  local transport="${3:-local}"
-  transport="${transport,,}"
-  [[ -n "$transport" ]] || transport="local"
-  if [[ "$transport" == "local" ]]; then
-    printf 'send-pool-prep-%s-%s' "$(queue_safe_token "$pool")" "$(queue_safe_token "$run_group")"
-  else
-    printf 'send-pool-prep-%s-%s-%s' "$(queue_safe_token "$transport")" "$(queue_safe_token "$pool")" "$(queue_safe_token "$run_group")"
-  fi
 }
 
 scheduled_job_protected_basenames() {
@@ -4094,67 +3115,6 @@ cached_all_scheduled_job_protected_basenames() {
   done
 }
 
-find_oldest_deletable_checkpoint_for_schedule() {
-  local schedule_job_id="$1"
-  local constraints_name="$2"
-  local result_basename_var="$3"
-  local result_epoch_var="$4"
-  local -n constraints_ref="$constraints_name"
-  local prefix dest_root line snap_name snap_epoch snap_dataset snap_base newest_base="" newest_epoch=0
-  local oldest_base="" oldest_epoch=0 affects=0 constraint member_dataset
-  local -A base_epoch=()
-  local -A base_datasets=()
-  local -A protected=()
-
-  printf -v "$result_basename_var" ''
-  printf -v "$result_epoch_var" '0'
-
-  dest_root="${SCHEDULE_DEST_ROOT[$schedule_job_id]:-}"
-  prefix="$(job_prefix_for_schedule "$schedule_job_id")"
-  [[ -n "$dest_root" ]] || return 1
-  dataset_exists "$dest_root" || return 1
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-    snap_dataset="${snap_name%@*}"
-    snap_base="${snap_name##*@}"
-    if [[ -z "${base_epoch[$snap_base]:-}" ]] || (( snap_epoch < base_epoch[$snap_base] )); then
-      base_epoch[$snap_base]="$snap_epoch"
-    fi
-    base_datasets[$snap_base]="${base_datasets[$snap_base]:-} ${snap_dataset}"
-    if (( snap_epoch >= newest_epoch )); then
-      newest_epoch="$snap_epoch"
-      newest_base="$snap_base"
-    fi
-  done < <(job_list_basenames_for_root "$dest_root" "$prefix")
-
-  scheduled_job_protected_basenames "$schedule_job_id" protected
-  collect_latest_common_checkpoint_basenames_for_schedule "$schedule_job_id" protected
-
-  for snap_base in "${!base_epoch[@]}"; do
-    [[ "$snap_base" == "$newest_base" ]] && continue
-    [[ -z "${protected[$snap_base]:-}" ]] || continue
-
-    affects=0
-    for member_dataset in ${base_datasets[$snap_base]:-}; do
-      if candidate_affects_any_constraint "$member_dataset" "$constraints_name"; then
-        affects=1
-        break
-      fi
-    done
-    (( affects == 1 )) || continue
-
-    if [[ -z "$oldest_base" ]] || (( ${base_epoch[$snap_base]} < oldest_epoch )); then
-      oldest_base="$snap_base"
-      oldest_epoch="${base_epoch[$snap_base]}"
-    fi
-  done
-
-  printf -v "$result_basename_var" '%s' "$oldest_base"
-  printf -v "$result_epoch_var" '%s' "$oldest_epoch"
-  [[ -n "$oldest_base" ]]
-}
-
 find_oldest_deletable_destination_snapshot_for_schedule() {
   local schedule_job_id="$1"
   local constraints_name="$2"
@@ -4211,357 +3171,6 @@ find_oldest_deletable_destination_snapshot_for_schedule() {
   printf -v "$result_snap_var" '%s' "$oldest_snap"
   printf -v "$result_epoch_var" '%s' "$oldest_epoch"
   [[ -n "$oldest_snap" ]]
-}
-
-find_oldest_deletable_destination_snapshot_for_pool() {
-  local pool="$1"
-  local constraints_name="$2"
-  local result_snap_var="$3"
-  local result_epoch_var="$4"
-  local -n constraints_ref="$constraints_name"
-  local dataset snap_name snap_epoch snap_dataset snap_base oldest_snap="" oldest_epoch=0
-  local userrefs schedule_job_id
-  local -A protected=()
-  local -A seen_snapshots=()
-
-  printf -v "$result_snap_var" ''
-  printf -v "$result_epoch_var" '0'
-
-  cached_all_scheduled_job_protected_basenames protected
-
-  while IFS= read -r dataset; do
-    [[ -n "$dataset" ]] || continue
-    load_send_dataset_snapshot_cache "$dataset"
-    while IFS=$'\t' read -r snap_name snap_epoch; do
-      [[ -n "$snap_name" && -n "$snap_epoch" ]] || continue
-      [[ -z "${seen_snapshots[$snap_name]:-}" ]] || continue
-      seen_snapshots["$snap_name"]=1
-
-      snap_dataset="${snap_name%@*}"
-      snap_base="${snap_name##*@}"
-
-      candidate_affects_any_constraint "$snap_dataset" "$constraints_name" || continue
-      [[ -z "${protected[$snap_base]:-}" ]] || continue
-      userrefs="$(send_snapshot_userrefs_count_cached "$snap_name")"
-      (( userrefs == 0 )) || continue
-      send_snapshot_has_clones_cached "$snap_name" && continue
-
-      schedule_job_id="$(parse_send_checkpoint_schedule_id "$snap_base" 2>/dev/null || true)"
-      if [[ -n "$schedule_job_id" ]]; then
-        snapshot_delete_checkpoint_job_exists "$schedule_job_id" "$snap_base" && continue
-      else
-        snapshot_delete_job_exists_for_snapshot "$snap_name" && continue
-      fi
-
-      if [[ -z "$oldest_snap" ]] || (( snap_epoch < oldest_epoch )); then
-        oldest_snap="$snap_name"
-        oldest_epoch="$snap_epoch"
-      fi
-    done <<< "${SEND_DATASET_SNAPSHOT_LINES_ASC[$dataset]}"
-  done < <(list_existing_destination_datasets_for_pool "$pool")
-
-  printf -v "$result_snap_var" '%s' "$oldest_snap"
-  printf -v "$result_epoch_var" '%s' "$oldest_epoch"
-  [[ -n "$oldest_snap" ]]
-}
-
-checkpoint_exists_for_member() {
-  local dataset="$1"
-  local basename="$2"
-  snapshot_exists "${dataset}@${basename}"
-}
-
-wait_for_post_delete_recheck_if_needed() {
-  local capacity_dataset="$1"
-  local constraints_name="$2"
-  local before_effective="$3"
-  local after_effective="$4"
-  local waited=0
-  local new_effective="$after_effective"
-
-  if (( after_effective > before_effective )); then
-    echo "$after_effective"
-    return 0
-  fi
-
-  if ! should_wait_for_post_delete_recheck "$capacity_dataset" "$constraints_name" "$after_effective" "$before_effective"; then
-    echo "$after_effective"
-    return 0
-  fi
-
-  while (( waited < POST_DELETE_RECHECK_WAIT_SECONDS )); do
-    sleep "$POST_DELETE_RECHECK_INTERVAL_SECONDS"
-    waited=$((waited + POST_DELETE_RECHECK_INTERVAL_SECONDS))
-    new_effective="$(get_dataset_effective_avail "$capacity_dataset" NO_CONSTRAINT_RECLAIM || true)"
-    [[ "$new_effective" =~ ^[0-9]+$ ]] || break
-    if (( new_effective > before_effective )); then
-      echo "$new_effective"
-      return 0
-    fi
-  done
-
-  echo "$new_effective"
-  return 0
-}
-
-# shellcheck disable=SC2034
-declare -A NO_CONSTRAINT_RECLAIM=()
-
-get_dataset_effective_avail() {
-  local dataset="$1"
-  local delta_name="${2:-NO_CONSTRAINT_RECLAIM}"
-  local effective
-  # shellcheck disable=SC2034
-  local -a constraints=()
-
-  get_dataset_active_constraints "$dataset" "$delta_name" effective constraints || {
-    echo ""
-    return 1
-  }
-  echo "$effective"
-}
-
-delete_checkpoint_basename_across_tree() {
-  local root_dataset="$1"
-  local basename="$2"
-  local prefix="$3"
-  local side_label="$4"
-  local snap_name snap_epoch snapshots=()
-
-  while IFS=$'\t' read -r snap_name snap_epoch; do
-    [[ -n "$snap_name" ]] || continue
-    [[ "${snap_name##*@}" == "$basename" ]] || continue
-    snapshots+=("$snap_name")
-  done < <(job_list_basenames_for_root "$root_dataset" "$prefix")
-
-  if (( ${#snapshots[@]} == 0 )); then
-    return 0
-  fi
-
-  for snap_name in "${snapshots[@]}"; do
-    log "Deleting ${side_label} send checkpoint: $snap_name"
-    zfs destroy "$snap_name"
-  done
-}
-
-delete_destination_snapshot() {
-  local snapshot="$1"
-  [[ -n "$snapshot" ]] || return 1
-  log "Deleting destination snapshot: $snapshot"
-  zfs destroy "$snapshot"
-}
-
-ensure_destination_space_for_schedule_job() {
-  local schedule_job_id="$1"
-  local dest_dataset="${SCHEDULE_DEST_ROOT[$schedule_job_id]}"
-  local threshold="${SCHEDULE_THRESHOLD_BYTES[$schedule_job_id]}"
-  local capacity_dataset effective after_effective candidate_snapshot
-  # shellcheck disable=SC2034
-  local active_constraints=()
-  local low_constraints_display
-
-  capacity_dataset="$(nearest_existing_dataset_ancestor "$dest_dataset")"
-  [[ -n "$capacity_dataset" ]] || return 1
-
-  while :; do
-    get_dataset_active_constraints "$capacity_dataset" NO_CONSTRAINT_RECLAIM effective active_constraints || return 1
-    (( effective >= threshold )) && return 0
-
-    low_constraints_display="$(format_constraint_list active_constraints)"
-    log "Destination ${dest_dataset} is below its free-space target: effective_avail=${effective} min_required=${threshold} active_constraints=${low_constraints_display}"
-
-    candidate_snapshot=""
-    local schedule_id best_id="" best_epoch=0 this_snapshot this_epoch
-    for schedule_id in "${SCHEDULE_JOB_IDS[@]}"; do
-      this_snapshot=""
-      this_epoch=0
-      if find_oldest_deletable_destination_snapshot_for_schedule "$schedule_id" active_constraints this_snapshot this_epoch; then
-        if [[ -z "$best_id" ]] || (( this_epoch < best_epoch )); then
-          best_id="$schedule_id"
-          best_epoch="$this_epoch"
-          candidate_snapshot="$this_snapshot"
-        fi
-      fi
-    done
-
-    [[ -n "$best_id" && -n "$candidate_snapshot" ]] || return 1
-
-    log "Destination ${dest_dataset} low on space -> deleting oldest eligible destination snapshot ${candidate_snapshot} (selected from schedule ${best_id})"
-    delete_destination_snapshot "$candidate_snapshot"
-
-    after_effective="$(get_dataset_effective_avail "$capacity_dataset" NO_CONSTRAINT_RECLAIM || true)"
-    [[ "$after_effective" =~ ^[0-9]+$ ]] || return 1
-    after_effective="$(wait_for_post_delete_recheck_if_needed "$capacity_dataset" active_constraints "$effective" "$after_effective")"
-    [[ "$after_effective" =~ ^[0-9]+$ ]] || return 1
-  done
-}
-
-schedule_job_blocked() {
-  local schedule_job_id="$1"
-  local file
-  local -A job=()
-  local state
-
-  schedule_paused "$schedule_job_id" && return 0
-  while IFS= read -r file; do
-    job_load "$file" job || continue
-    [[ "$(job_get job JOB_TYPE)" == "send" ]] || continue
-    [[ "$(job_get job JOB_MODE)" == "scheduled" ]] || continue
-    [[ "$(job_get job SCHEDULE_JOB_ID)" == "$schedule_job_id" ]] || continue
-    send_job_cancelled job && continue
-    state="$(job_get job STATE)"
-    if [[ "$state" == "queued" || "$state" == "running" || "$state" == "retry_wait" || "$state" == "canceling" ]]; then
-      return 0
-    fi
-  done < <(list_job_files)
-
-  return 1
-}
-
-schedule_window_exists() {
-  local schedule_job_id="$1"
-  local window_key="$2"
-  local file accepted=0
-  local -A job=()
-
-  [[ "$schedule_job_id" =~ ^[a-f0-9]{12}$ && "$window_key" =~ ^[0-9]+$ ]] || return 1
-  if [[ -f "$OPS_STATUS_DIR/schedule-accepted/$schedule_job_id" ]]; then
-    read -r accepted < "$OPS_STATUS_DIR/schedule-accepted/$schedule_job_id" || true
-    [[ "$accepted" =~ ^[0-9]+$ ]] && (( accepted >= window_key )) && return 0
-  fi
-  while IFS= read -r file; do
-    job_load "$file" job || continue
-    [[ "$(job_get job JOB_TYPE)" == "send" ]] || continue
-    [[ "$(job_get job JOB_MODE)" == "scheduled" ]] || continue
-    [[ "$(job_get job SCHEDULE_JOB_ID)" == "$schedule_job_id" ]] || continue
-    [[ "$(job_get job WINDOW_KEY)" == "$window_key" ]] && return 0
-  done < <(list_job_files)
-
-  return 1
-}
-
-# Acceptance is independent of success and retained until RAM is lost. Clearing
-# failed display records must not recreate an exhausted scheduled occurrence.
-record_accepted_schedule_window() {
-  local schedule_job_id="$1" window_key="$2" tmp
-  [[ "$schedule_job_id" =~ ^[a-f0-9]{12}$ && "$window_key" =~ ^[0-9]+$ ]] || return 1
-  ops_ensure_dir "$OPS_STATUS_DIR/schedule-accepted" || return 1
-  tmp="$(mktemp "$OPS_STATUS_DIR/schedule-accepted/.pending.XXXXXX")" || return 1
-  printf '%s\n' "$window_key" > "$tmp"
-  mv "$tmp" "$OPS_STATUS_DIR/schedule-accepted/$schedule_job_id"
-}
-
-enqueue_scheduled_send_jobs_due() (
-  local schedule_fd
-  exec {schedule_fd}>"$OPS_ROOT/schedule-admission.lock" || return 1
-  flock -x "$schedule_fd" || return 1
-  enqueue_scheduled_send_jobs_due_locked "$@"
-)
-
-enqueue_scheduled_send_jobs_due_locked() {
-  local now_epoch="$1"
-  local job_id frequency current_window last_completed_window requested_at requested_epoch
-  local resume_basename previous_basename dest_pool run_group_id prep_job_id pool readiness_message send_transport pool_key
-  local due_specs spec_id spec_due
-  local -A configured_due=()
-  local -a due_jobs=()
-  local -a due_pool_keys=()
-  local -A due_window=()
-  local -A due_resume_basename=()
-  local -A due_previous_basename=()
-  local -A due_is_resume=()
-  local -A due_pool=()
-  local -A due_transport=()
-  local -A pool_schedule_ids=()
-  local -A pool_key_pool=()
-  local -A pool_key_transport=()
-  local -A seen_pool=()
-
-  if [[ "$SEND_SCHEDULE_SPECS" != '{}' && -n "$SEND_SCHEDULE_SPECS" ]]; then
-    due_specs="$(printf '%s' "$SEND_SCHEDULE_SPECS" | php "${BASH_SOURCE[0]%/*}/../php/send-schedule-occurrences.php" "$now_epoch")" || return 1
-    while IFS='|' read -r spec_id spec_due; do
-      [[ "$spec_id" =~ ^[a-f0-9]{12}$ ]] || continue
-      configured_due["$spec_id"]="$spec_due"
-    done <<< "$due_specs"
-  fi
-  load_schedule_state
-  requested_epoch="$now_epoch"
-  requested_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ' -r "$requested_epoch" 2>/dev/null || date -u +'%Y-%m-%dT%H:%M:%SZ')"
-  run_group_id="scheduled-${requested_epoch}"
-
-  for job_id in "${SCHEDULE_JOB_IDS[@]}"; do
-    [[ "${SCHEDULE_TRANSPORT[$job_id]:-local}" == local || "${SCHEDULE_TRANSPORT[$job_id]:-local}" == ssh ]] && continue
-    schedule_paused "$job_id" && continue
-    frequency="${SCHEDULE_FREQUENCY[$job_id]}"
-    if [[ -n "${configured_due[$job_id]+set}" ]]; then
-      current_window="${configured_due[$job_id]}"
-    else
-      current_window="$(frequency_window_key "$frequency" "$now_epoch")"
-    fi
-    [[ "$current_window" =~ ^[0-9]+$ ]] || continue
-
-    last_completed_window="$(last_completed_schedule_window_key "$job_id")"
-    [[ "$last_completed_window" =~ ^[0-9]+$ ]] || last_completed_window=0
-    if (( last_completed_window >= current_window )); then
-      continue
-    fi
-
-    schedule_job_blocked "$job_id" && continue
-
-    schedule_window_exists "$job_id" "$current_window" && continue
-
-    scheduled_send_job_zfs_actionable "$job_id" readiness_message || {
-      log "Deferring scheduled send ${job_id}; ZFS source/destination is not ready: ${readiness_message}"
-      continue
-    }
-
-    resume_basename=""
-    previous_basename=""
-    if schedule_can_resume_current_window "$job_id" "$current_window" resume_basename previous_basename; then
-      due_is_resume["$job_id"]="1"
-      due_resume_basename["$job_id"]="$resume_basename"
-      due_previous_basename["$job_id"]="$previous_basename"
-    else
-      due_is_resume["$job_id"]="0"
-    fi
-
-    dest_pool="$(schedule_destination_pool "$job_id" || true)"
-    [[ -n "$dest_pool" ]] || continue
-    send_transport="${SCHEDULE_TRANSPORT[$job_id]:-local}"
-    send_transport="${send_transport,,}"
-    [[ -n "$send_transport" ]] || send_transport="local"
-    pool_key="${send_transport}|${dest_pool}"
-    due_jobs+=("$job_id")
-    due_window["$job_id"]="$current_window"
-    due_pool["$job_id"]="$dest_pool"
-    due_transport["$job_id"]="$send_transport"
-    pool_schedule_ids["$pool_key"]="${pool_schedule_ids[$pool_key]:-}${job_id} "
-    pool_key_pool["$pool_key"]="$dest_pool"
-    pool_key_transport["$pool_key"]="$send_transport"
-    if [[ -z "${seen_pool[$pool_key]:-}" ]]; then
-      seen_pool["$pool_key"]=1
-      due_pool_keys+=("$pool_key")
-    fi
-  done
-
-  for pool_key in "${due_pool_keys[@]}"; do
-    enqueue_pool_prep_job "${pool_key_pool[$pool_key]}" "$run_group_id" "$requested_epoch" "$requested_at" "${pool_schedule_ids[$pool_key]}" "${pool_key_transport[$pool_key]}" || true
-  done
-
-  for job_id in "${due_jobs[@]}"; do
-    pool="${due_pool[$job_id]}"
-    send_transport="${due_transport[$job_id]:-local}"
-    prep_job_id="$(pool_prep_job_id_for_group "$pool" "$run_group_id" "$send_transport")"
-    if [[ "${due_is_resume[$job_id]:-0}" == "1" ]]; then
-      enqueue_resume_prepare_job "$job_id" "${due_window[$job_id]}" "$requested_epoch" "$requested_at" \
-        "${due_resume_basename[$job_id]}" "${due_previous_basename[$job_id]:-}" "$prep_job_id" "$pool" "$run_group_id" && record_accepted_schedule_window "$job_id" "${due_window[$job_id]}" || true
-    else
-      enqueue_scheduled_prepare_job "$job_id" "${due_window[$job_id]}" "$requested_epoch" "$requested_at" \
-        "$prep_job_id" "$pool" "$run_group_id" "1" "Queued by schedule." && record_accepted_schedule_window "$job_id" "${due_window[$job_id]}" || true
-    fi
-  done
-
-  return 0
 }
 
 prune_old_jobs() {
@@ -4742,12 +3351,13 @@ retire_unstarted_local_send_jobs() {
     [[ -n "$id" ]] || continue
     job_claim_active "$id" && continue
     acquire_job_claim "$id" || continue
-    if job_load "$path" retired_job; then
+    if job_load "$path" retired_job && [[ "${retired_job[JOB_ID]:-}" == "$id" ]] && legacy_local_send_job retired_job; then
       case "${retired_job[STATE]:-}" in
         queued|retry_wait)
           retired_job[STATE]=failed
           retired_job[PHASE]=coordinator_cutover
-          retired_job[MESSAGE]='Replication execution moved to the coordinator. This old queue entry will not replay; review interrupted transfers before Retry.'
+          retired_job[LAST_ERROR]='This legacy send cannot be replayed. Check the receiver for interrupted transfers before starting a new run.'
+          retired_job[LAST_MESSAGE]="${retired_job[LAST_ERROR]}"
           if [[ -n "${retired_job[ATTEMPT_TOKEN]:-}" || "${retired_job[JOB_MODE]:-}" == manual_snapshot ]]; then
             retired_job[RECOVERY_REQUIRED]=1
           fi
@@ -4761,7 +3371,8 @@ retire_unstarted_local_send_jobs() {
 
 legacy_local_send_job() {
   local -n legacy_job_ref="$1"
-  [[ "${legacy_job_ref[JOB_TYPE]:-}" == send && ( "${legacy_job_ref[SEND_TRANSPORT]:-${legacy_job_ref[TRANSPORT]:-local}}" == local || "${legacy_job_ref[SEND_TRANSPORT]:-${legacy_job_ref[TRANSPORT]:-local}}" == ssh ) ]]
+  local transport="${legacy_job_ref[SEND_TRANSPORT]:-${legacy_job_ref[TRANSPORT]:-local}}"
+  [[ "${legacy_job_ref[JOB_TYPE]:-}" == send && ( "${transport,,}" == local || "${transport,,}" == ssh ) ]]
 }
 
 send_job_matches_selector() {
@@ -4810,22 +3421,6 @@ send_job_ready_for_selector() {
   [[ -n "$job_id" ]] || return 1
   job_claim_active "$job_id" && return 1
   return 0
-}
-
-count_ready_send_jobs() {
-  local now_epoch="$1"
-  local selector="${2:-any}"
-  local file count=0
-  local -A job=()
-
-  while IFS= read -r file; do
-    job_load "$file" job || continue
-    if send_job_ready_for_selector job "$selector" "$now_epoch"; then
-      count=$((count + 1))
-    fi
-  done < <(list_job_files)
-
-  printf '%s' "$count"
 }
 
 list_ready_send_job_paths() {
@@ -4882,36 +3477,6 @@ claim_next_send_job() {
   return 0
 }
 
-claim_next_delete_job() {
-  local result_path_var="$1"
-  local best_path=""
-  local best_sort=-1
-  local file state retry_at sort_key
-  local -A job=()
-  local now_epoch
-  now_epoch="$(date +%s)"
-
-  printf -v "$result_path_var" ''
-
-  while IFS= read -r file; do
-    job_load "$file" job || continue
-    [[ "$(job_get job JOB_TYPE)" == "snapshot_delete" ]] || continue
-    state="$(job_get job STATE)"
-    retry_at="$(job_get job RETRY_AT 0)"
-    job_is_retry_ready "$state" "$retry_at" "$now_epoch" || continue
-    sort_key="$(job_get job QUEUE_SORT 0)"
-    [[ "$sort_key" =~ ^[0-9]+$ ]] || sort_key=0
-    if (( best_sort == -1 || sort_key < best_sort )); then
-      best_sort="$sort_key"
-      best_path="$file"
-    fi
-  done < <(list_job_files)
-
-  [[ -n "$best_path" ]] || return 1
-  printf -v "$result_path_var" '%s' "$best_path"
-  return 0
-}
-
 reconcile_stale_jobs() {
   local file state worker_pid phase
   local -A job=()
@@ -4923,15 +3488,27 @@ reconcile_stale_jobs() {
     state="$(job_get job STATE)"
     if [[ "$state" == canceling ]]; then
       stop_send_process_group "$(job_get job WORKER_PGID)" "$(job_get job WORKER_START)" || continue
+      # Shutdown can take several seconds. Only confirm the exact cancellation
+      # that owned the process group we just checked.
       local cancel_fd
-      exec {cancel_fd}>"$OPS_ROOT/send-state.lock"
-      flock "$cancel_fd"
-      job_load "$file" job || { exec {cancel_fd}>&-; continue; }
+      local -A current=()
+      zfsas_safe_runtime_file "$OPS_ROOT/send-state.lock" || return 1
+      exec {cancel_fd}>>"$OPS_ROOT/send-state.lock" || return 1
+      flock "$cancel_fd" || { exec {cancel_fd}>&-; return 1; }
+      if ! job_load "$file" current || [[ "${current[STATE]:-}" != canceling ||
+          "${current[JOB_ID]:-}" != "${job[JOB_ID]:-}" || "${current[REVISION]:-0}" != "${job[REVISION]:-0}" ||
+          "${current[PARENT_RUN_ID]:-}" != "${job[PARENT_RUN_ID]:-}" ||
+          "${current[WORKER_PGID]:-}" != "${job[WORKER_PGID]:-}" || "${current[WORKER_START]:-}" != "${job[WORKER_START]:-}" ]]; then
+        exec {cancel_fd}>&-
+        continue
+      fi
       job[STATE]="failed"; job[PHASE]="canceled"; job[WORKER_PID]=""
       job[LAST_MESSAGE]="Canceled; schedule paused until Resume."
       job[LAST_ERROR]="Canceled by user."
-      job[REVISION]="$(( ${job[REVISION]:-0} + 1 ))"
-      job_write_unlocked "$file" job || true
+      local revision="${current[REVISION]:-0}"
+      [[ "$revision" =~ ^[0-9]{1,18}$ ]] || { exec {cancel_fd}>&-; return 1; }
+      job[REVISION]="$(( 10#$revision + 1 ))"
+      job_write_unlocked "$file" job || { exec {cancel_fd}>&-; return 1; }
       exec {cancel_fd}>&-
       continue
     fi
@@ -5237,16 +3814,19 @@ acquire_dataset_gates() {
   local mode="$1"; shift
   local dataset key fd
   DATASET_GATE_FDS=()
+  ops_ensure_dir "$OPS_ROOT" || return 1
   ops_ensure_dir "$OPS_ROOT/dataset-locks" || return 1
-  exec {fd}>"$OPS_ROOT/auto-cleanup.lock" || return 1
-  chmod 0660 "$OPS_ROOT/auto-cleanup.lock"; ops_apply_owner "$OPS_ROOT/auto-cleanup.lock"
+  zfsas_safe_runtime_file "$OPS_ROOT/auto-cleanup.lock" || return 1
+  exec {fd}>>"$OPS_ROOT/auto-cleanup.lock" || return 1
+  chmod 0600 "$OPS_ROOT/auto-cleanup.lock"; ops_apply_owner "$OPS_ROOT/auto-cleanup.lock"
   if ! flock -n -s "$fd"; then exec {fd}>&-; return 1; fi
   DATASET_GATE_FDS+=("$fd")
   while IFS= read -r dataset; do
     [[ -n "$dataset" ]] || continue
     key="$(printf '%s' "$dataset" | sha256sum | cut -d' ' -f1)"
-    exec {fd}>"$OPS_ROOT/dataset-locks/$key.lock" || { release_dataset_gates; return 1; }
-    chmod 0660 "$OPS_ROOT/dataset-locks/$key.lock"; ops_apply_owner "$OPS_ROOT/dataset-locks/$key.lock"
+    zfsas_safe_runtime_file "$OPS_ROOT/dataset-locks/$key.lock" || return 1
+    exec {fd}>>"$OPS_ROOT/dataset-locks/$key.lock" || { release_dataset_gates; return 1; }
+    chmod 0600 "$OPS_ROOT/dataset-locks/$key.lock"; ops_apply_owner "$OPS_ROOT/dataset-locks/$key.lock"
     if ! flock -n "$mode" "$fd"; then exec {fd}>&-; release_dataset_gates; return 1; fi
     DATASET_GATE_FDS+=("$fd")
   done < <(for dataset in "$@"; do
@@ -5360,49 +3940,24 @@ list_schedule_job_ids_for_destination_pool() {
   done
 }
 
-list_existing_destination_datasets_for_pool() {
-  local pool="$1"
-  local schedule_job_id dataset
-  local -A seen=()
-  local datasets=""
-
-  if [[ -n "${SEND_DESTINATION_DATASETS_BY_POOL[$pool]+set}" ]]; then
-    printf '%s' "${SEND_DESTINATION_DATASETS_BY_POOL[$pool]}"
-    return 0
-  fi
-
-  while IFS= read -r schedule_job_id; do
-    [[ -n "$schedule_job_id" ]] || continue
-    while IFS= read -r dataset; do
-      [[ -n "$dataset" ]] || continue
-      [[ -z "${seen[$dataset]:-}" ]] || continue
-      seen["$dataset"]=1
-      datasets+="${dataset}"$'\n'
-    done < <(list_existing_destination_datasets_for_schedule "$schedule_job_id")
-  done < <(list_schedule_job_ids_for_destination_pool "$pool")
-
-  SEND_DESTINATION_DATASETS_BY_POOL["$pool"]="$datasets"
-  printf '%s' "$datasets"
-}
-
 add_planned_reclaim_for_capacity_dataset() {
   local reclaimed_dataset="$1"
   local reclaim_bytes="$2"
   local capacity_dataset="$3"
   local delta_map_name="$4"
-  local token base
+  local token base constraints transport="${5:-local}"
 
   [[ -n "$capacity_dataset" && -n "$delta_map_name" ]] || return 0
   [[ "$reclaim_bytes" =~ ^[0-9]+$ ]] || return 0
   (( reclaim_bytes > 0 )) || return 0
 
   local -n delta_ref="$delta_map_name"
-
+  constraints="$(emit_dataset_capacity_constraints_for_transport "$capacity_dataset" "$transport")" || return 1
   while IFS=$'\t' read -r token base; do
     [[ -n "$token" ]] || continue
     candidate_affects_constraint "$reclaimed_dataset" "$token" || continue
     delta_ref["$token"]=$(( ${delta_ref[$token]:-0} + reclaim_bytes ))
-  done < <(emit_dataset_capacity_constraints "$capacity_dataset")
+  done <<< "$constraints"
 }
 
 queue_destination_retention_for_dataset() {
@@ -5478,7 +4033,7 @@ queue_destination_retention_for_dataset() {
           fi
           queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by post-send zero-change cleanup." || true
           if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
           fi
           continue
         fi
@@ -5500,13 +4055,13 @@ queue_destination_retention_for_dataset() {
         [[ -z "${queued_checkpoint_basenames[$snap_base]:-}" ]] || continue
         queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send retention cleanup." "$snapshot_schedule_job_id" "destination_checkpoint" || true
         if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-          add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+          add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
         fi
         queued_checkpoint_basenames["$snap_base"]=1
       else
         queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send retention cleanup." || true
         if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-          add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+          add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
         fi
       fi
       continue
@@ -5526,13 +4081,13 @@ queue_destination_retention_for_dataset() {
           [[ -z "${queued_checkpoint_basenames[$snap_base]:-}" ]] || continue
           queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send weekly retention cleanup." "$snapshot_schedule_job_id" "destination_checkpoint" || true
           if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
           fi
           queued_checkpoint_basenames["$snap_base"]=1
         else
           queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send weekly retention cleanup." || true
           if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
           fi
         fi
       fi
@@ -5553,13 +4108,13 @@ queue_destination_retention_for_dataset() {
           [[ -z "${queued_checkpoint_basenames[$snap_base]:-}" ]] || continue
           queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send daily retention cleanup." "$snapshot_schedule_job_id" "destination_checkpoint" || true
           if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
           fi
           queued_checkpoint_basenames["$snap_base"]=1
         else
           queue_snapshot_delete_job "$dataset" "$snap_name" "$snap_epoch" "Queued by scheduled-send daily retention cleanup." || true
           if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+            add_planned_reclaim_for_capacity_dataset "$dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
           fi
         fi
       fi
@@ -5618,10 +4173,11 @@ queue_pool_retention_cleanup() {
   local pool="$1"
   local capacity_dataset="$2"
   local delta_map_name="$3"
-  local schedule_job_id dataset newest_send_basename=""
+  local schedule_job_id dataset newest_send_basename="" transport="${4:-local}"
 
   while IFS= read -r schedule_job_id; do
     [[ -n "$schedule_job_id" ]] || continue
+    [[ "${SCHEDULE_TRANSPORT[$schedule_job_id]:-local}" == "$transport" ]] || continue
     latest_checkpoint_basename_for_schedule "$schedule_job_id" newest_send_basename
     while IFS= read -r dataset; do
       [[ -n "$dataset" ]] || continue
@@ -5635,7 +4191,7 @@ queue_pool_free_space_cleanup_for_target() {
   local capacity_dataset="$2"
   local target_bytes="$3"
   local delta_map_name="$4"
-  local effective candidate_snapshot candidate_epoch candidate_dataset
+  local effective candidate_snapshot candidate_epoch candidate_dataset transport="${5:-local}"
   local schedule_id best_id="" best_epoch=0 this_snapshot this_epoch snapshot_basename snapshot_schedule_id delete_scope
   # shellcheck disable=SC2034
   local -a active_constraints=()
@@ -5644,7 +4200,7 @@ queue_pool_free_space_cleanup_for_target() {
   [[ "$target_bytes" =~ ^[0-9]+$ ]] || return 1
 
   while :; do
-    get_dataset_active_constraints "$capacity_dataset" "$delta_map_name" effective active_constraints || return 1
+    get_dataset_active_constraints "$capacity_dataset" "$delta_map_name" effective active_constraints "$transport" || return 1
     (( effective >= target_bytes )) && return 0
 
     candidate_snapshot=""
@@ -5653,6 +4209,7 @@ queue_pool_free_space_cleanup_for_target() {
     best_epoch=0
     for schedule_id in "${SCHEDULE_JOB_IDS[@]}"; do
       [[ -n "$schedule_id" ]] || continue
+      [[ "${SCHEDULE_TRANSPORT[$schedule_id]:-local}" == "$transport" ]] || continue
       [[ "$(schedule_destination_pool "$schedule_id")" == "$pool" ]] || continue
       this_snapshot=""
       this_epoch=0
@@ -5676,7 +4233,7 @@ queue_pool_free_space_cleanup_for_target() {
     fi
     queue_snapshot_delete_job "$candidate_dataset" "$candidate_snapshot" "$candidate_epoch" "Queued by scheduled-send low-space cleanup." "$snapshot_schedule_id" "$delete_scope" || true
     if (( QUEUE_DELETE_LAST_ADDED == 1 )); then
-      add_planned_reclaim_for_capacity_dataset "$candidate_dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name"
+      add_planned_reclaim_for_capacity_dataset "$candidate_dataset" "$QUEUE_DELETE_LAST_ESTIMATED_RECLAIM" "$capacity_dataset" "$delta_map_name" "$transport" || return 1
       continue
     fi
 
@@ -5693,29 +4250,7 @@ queue_pool_free_space_cleanup_for_schedule() {
 
   pool="$(schedule_destination_pool "$schedule_job_id")"
   [[ "$threshold" =~ ^[0-9]+$ ]] || return 1
-  queue_pool_free_space_cleanup_for_target "$pool" "$capacity_dataset" "$threshold" "$delta_map_name"
-}
-
-queue_schedule_retention_cleanup() {
-  local schedule_job_id="$1"
-  local dataset newest_send_basename=""
-
-  latest_checkpoint_basename_for_schedule "$schedule_job_id" newest_send_basename
-  while IFS= read -r dataset; do
-    [[ -n "$dataset" ]] || continue
-    queue_destination_retention_for_dataset "$dataset" "$schedule_job_id" "$newest_send_basename" "retention"
-  done < <(list_existing_destination_datasets_for_schedule "$schedule_job_id")
-}
-
-queue_schedule_zero_change_cleanup() {
-  local schedule_job_id="$1"
-  local dataset newest_send_basename=""
-
-  latest_checkpoint_basename_for_schedule "$schedule_job_id" newest_send_basename
-  while IFS= read -r dataset; do
-    [[ -n "$dataset" ]] || continue
-    queue_destination_retention_for_dataset "$dataset" "$schedule_job_id" "$newest_send_basename" "zero_change"
-  done < <(list_existing_destination_datasets_for_schedule "$schedule_job_id")
+  queue_pool_free_space_cleanup_for_target "$pool" "$capacity_dataset" "$threshold" "$delta_map_name" "${SCHEDULE_TRANSPORT[$schedule_job_id]:-local}"
 }
 
 queue_schedule_zero_change_cleanup_for_dataset() {
@@ -5747,23 +4282,44 @@ defer_send_launch_approval() {
   return 1
 }
 
+fail_send_launch_approval() {
+  local -n failed_launch="$2"
+  failed_launch[STATE]="failed"
+  failed_launch[PHASE]="$3"
+  failed_launch[RETRY_AT]="0"
+  failed_launch[WORKER_PID]=""
+  failed_launch[LAST_ERROR]="$4"
+  failed_launch[LAST_MESSAGE]="$4"
+  preserve_failed_send_log_for_job "$2" || true
+  job_write "$1" "$2"
+}
+
 approve_send_job_space_for_launch() {
   local job_path="$1"
   local reservation_pid="$2"
-  local job_id destination capacity_dataset dest_pool required_bytes buffer_bytes needed_bytes available_bytes freeing_bytes shortfall threshold_bytes cleanup_target now_epoch last_cleanup_at prep_job_id prep_path prep_state send_transport
+  local job_id destination capacity_dataset dest_pool required_bytes buffer_bytes needed_bytes="" available_bytes=""
+  local freeing_bytes shortfall threshold_bytes cleanup_target now_epoch last_cleanup_at prep_job_id prep_path prep_state send_transport
   local -A launch_job=()
   local -A prep_job=()
   local -A planned_reclaim=()
 
   [[ -n "$job_path" && "$reservation_pid" =~ ^[0-9]+$ ]] || return 1
   job_load "$job_path" launch_job || return 1
+  # Capacity approval can initiate retention cleanup before a worker exists.
+  if ! validate_send_retention; then
+    fail_send_launch_approval "$job_path" launch_job invalid_config "Invalid destination retention settings. Review the retention windows before sending."
+    return 1
+  fi
   job_id="$(job_get launch_job JOB_ID)"
   destination="$(job_get launch_job SEND_PLAN_DESTINATION)"
   [[ -n "$destination" ]] || destination="$(job_get launch_job DESTINATION_ROOT)"
   required_bytes="$(job_get launch_job SPACE_REQUIRED_BYTES 0)"
-  send_transport="$(job_get launch_job SEND_TRANSPORT local)"
+  send_transport="${launch_job[SEND_TRANSPORT]:-${launch_job[TRANSPORT]:-local}}"
   send_transport="${send_transport,,}"
-  [[ -n "$send_transport" ]] || send_transport="local"
+  if [[ "$send_transport" != local && "$send_transport" != ssh ]]; then
+    fail_send_launch_approval "$job_path" launch_job unsupported_transport "This legacy transport cannot verify the receiver. Review the job and use local or SSH replication."
+    return 1
+  fi
   [[ -n "$job_id" && -n "$destination" && "$required_bytes" =~ ^[0-9]+$ ]] || return 1
 
   prep_job_id="$(job_get launch_job PREP_JOB_ID)"
@@ -5790,12 +4346,14 @@ approve_send_job_space_for_launch() {
   if (( required_bytes == 0 )); then
     launch_job[LAST_MESSAGE]="Destination space approval not required."
     launch_job[SPACE_APPROVED_AT]="$(date +%s)"
-    job_write "$job_path" launch_job || true
-    return 0
+    job_write "$job_path" launch_job
+    return
   fi
 
-  capacity_dataset="$(nearest_existing_dataset_ancestor_for_transport "$destination" "$send_transport" || true)"
-  [[ -n "$capacity_dataset" ]] || capacity_dataset="${destination%%/*}"
+  if ! capacity_dataset="$(nearest_existing_dataset_ancestor_for_transport "$destination" "$send_transport")" || [[ -z "$capacity_dataset" ]]; then
+    defer_send_launch_approval "$job_path" launch_job "Unable to verify the destination pool. Check receiver availability." 30
+    return 1
+  fi
   dest_pool="${capacity_dataset%%/*}"
   [[ -n "$dest_pool" ]] || return 1
 
@@ -5803,15 +4361,23 @@ approve_send_job_space_for_launch() {
   if acquire_send_space_reservation_for_transport "$job_id" "$reservation_pid" "$destination" "$capacity_dataset" "$required_bytes" "$buffer_bytes" available_bytes needed_bytes "$send_transport"; then
     launch_job[LAST_MESSAGE]="Destination space approved."
     launch_job[SPACE_APPROVED_AT]="$(date +%s)"
-    job_write "$job_path" launch_job || true
+    if ! job_write "$job_path" launch_job; then
+      release_send_space_reservation_for_job "$job_id"
+      return 1
+    fi
     return 0
   fi
 
-  [[ "$needed_bytes" =~ ^[0-9]+$ ]] || needed_bytes=$(( required_bytes + buffer_bytes ))
-  [[ "$available_bytes" =~ ^[0-9]+$ ]] || available_bytes=0
+  # Reservation I/O failures do not establish a measured shortage.
+  if [[ ! "$needed_bytes" =~ ^[0-9]+$ || ! "$available_bytes" =~ ^[0-9]+$ ]]; then
+    defer_send_launch_approval "$job_path" launch_job "Unable to verify destination space or reserve capacity. Check the receiver and runtime storage." 30
+    return 1
+  fi
   shortfall=$(( needed_bytes > available_bytes ? needed_bytes - available_bytes : 0 ))
-  freeing_bytes="$(get_pool_freeing_for_transport "$dest_pool" "$send_transport")"
-  [[ "$freeing_bytes" =~ ^[0-9]+$ ]] || freeing_bytes=0
+  if ! freeing_bytes="$(get_pool_freeing_for_transport "$dest_pool" "$send_transport")" || [[ ! "$freeing_bytes" =~ ^[0-9]+$ ]]; then
+    defer_send_launch_approval "$job_path" launch_job "Unable to measure pending ZFS space reclamation." 30
+    return 1
+  fi
 
   if (( shortfall <= 0 || freeing_bytes >= shortfall )); then
     defer_send_launch_approval "$job_path" launch_job "Waiting for ZFS freeing to satisfy destination space." 3
@@ -5837,15 +4403,18 @@ approve_send_job_space_for_launch() {
   fi
   launch_job[SPACE_CLEANUP_REQUESTED_AT]="$now_epoch"
   launch_job[LAST_MESSAGE]="Planning destination cleanup for send space."
-  job_write "$job_path" launch_job || true
+  if ! job_write "$job_path" launch_job; then
+    release_pool_prep_lock "$dest_pool"
+    return 1
+  fi
   cleanup_target="$needed_bytes"
   threshold_bytes="$(job_get launch_job THRESHOLD_BYTES 0)"
   if [[ "$threshold_bytes" =~ ^[0-9]+$ ]] && (( threshold_bytes > cleanup_target )); then
     cleanup_target="$threshold_bytes"
   fi
   log "Destination space approval is short on pool ${dest_pool}; queue manager is planning cleanup up to ${cleanup_target} bytes for ${job_id}."
-  queue_pool_retention_cleanup "$dest_pool" "$capacity_dataset" planned_reclaim || true
-  queue_pool_free_space_cleanup_for_target "$dest_pool" "$capacity_dataset" "$cleanup_target" planned_reclaim || true
+  queue_pool_retention_cleanup "$dest_pool" "$capacity_dataset" planned_reclaim "$send_transport" || true
+  queue_pool_free_space_cleanup_for_target "$dest_pool" "$capacity_dataset" "$cleanup_target" planned_reclaim "$send_transport" || true
   release_pool_prep_lock "$dest_pool"
   if pool_has_active_delete_jobs "$dest_pool"; then
     ensure_delete_worker_for_backlog
@@ -5855,30 +4424,7 @@ approve_send_job_space_for_launch() {
   elif (( freeing_bytes > 0 )); then
     defer_send_launch_approval "$job_path" launch_job "Waiting for ZFS freeing before measuring destination space again." 3
   else
-    launch_job[STATE]="failed"
-    launch_job[PHASE]="insufficient_space"
-    launch_job[RETRY_AT]="0"
-    launch_job[WORKER_PID]=""
-    launch_job[LAST_ERROR]="Insufficient destination space: need ${needed_bytes} bytes, measured ${available_bytes} available. No eligible cleanup remains. Free space or change the destination, then Retry."
-    launch_job[LAST_MESSAGE]="${launch_job[LAST_ERROR]}"
-    preserve_failed_send_log_for_job launch_job || true
-    job_write "$job_path" launch_job || return 1
+    fail_send_launch_approval "$job_path" launch_job insufficient_space "Insufficient destination space: need ${needed_bytes} bytes, measured ${available_bytes} available. No eligible cleanup remains. Check the receiver and free space or change the destination before starting a new run."
   fi
   return 1
-}
-
-cleanup_stale_send_transfer_slots() { with_transfer_slot_lock cleanup_stale_send_transfer_slots_locked "$@"; }
-
-acquire_send_transfer_slot() { with_transfer_slot_lock acquire_send_transfer_slot_locked "$@"; }
-
-release_send_transfer_slot() { with_transfer_slot_lock release_send_transfer_slot_locked "$@"; }
-
-with_transfer_slot_lock() {
-  local slot_fd slot_rc=0
-  mkdir -p "$SEND_TRANSFER_RUNTIME_DIR" || return 1
-  exec {slot_fd}>"$SEND_TRANSFER_RUNTIME_DIR/slots.lock" || return 1
-  flock -x "$slot_fd" || { exec {slot_fd}>&-; return 1; }
-  "$@" || slot_rc=$?
-  exec {slot_fd}>&-
-  return "$slot_rc"
 }

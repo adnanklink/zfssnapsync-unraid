@@ -123,11 +123,8 @@ if ($expectsJson) {
 
 $pluginName = 'zfs.snapsync';
 $configDir = "/boot/config/plugins/{$pluginName}";
-$configFile = "{$configDir}/zfs_send.conf";
 $syncScript = "/usr/local/emhttp/plugins/{$pluginName}/scripts/sync-cron.sh";
-$defaultConfig = zfsas_send_defaults();
-$config = zfsas_send_parse_config_file($configFile, $defaultConfig);
-$saveResult = zfsas_send_handle_save_request($_POST, $configDir, $configFile, $syncScript, $config, $returnUrl);
+$saveResult = zfsas_send_handle_save_request($_POST, $configDir, $syncScript, $returnUrl);
 
 if ($expectsJson) {
     zfsas_emit_marked_json([

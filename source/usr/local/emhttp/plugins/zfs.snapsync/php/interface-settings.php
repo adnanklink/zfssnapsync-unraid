@@ -15,7 +15,7 @@ function zfsas_interface_save($dir, $enabled, $revision)
             throw new RuntimeException('Interface settings changed. Reload this page before saving.');
         }
         if ($current['enabled'] === $enabled) { return $current; }
-        if (!is_dir($dir) && !@mkdir($dir, 0775, true)) { throw new RuntimeException('Unable to create configuration directory.'); }
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true)) { throw new RuntimeException('Unable to create configuration directory.'); }
         $path = $dir . '/show-tab';
         $tmp = @tempnam($dir, '.show-tab-');
         if ($tmp === false) { throw new RuntimeException('Unable to prepare interface settings.'); }

@@ -1,12 +1,52 @@
 <?php
+require_once __DIR__.'/config-numbers.php';
+// Caller supplies one dataset's managed history, newest first. Written
+// describes the preceding snapshot and cannot override calendar retention.
+function zfsas_retention_reason(int $epoch, int $now, array $config, array &$anchors): string
+{
+    $age=$now-$epoch;
+    if ($age > $config['keepWeekly']*86400) return 'age_window';
+    if ($age > $config['keepDaily']*86400) {
+        $key='week:'.zfsas_sm_retention_week($epoch);
+        $reason='weekly_consolidation';
+    } elseif ($age > $config['keepAll']*86400) {
+        $key='day:'.date('Y-m-d',$epoch);
+        $reason='daily_consolidation';
+    } else return 'recent';
+    if (isset($anchors[$key])) return $reason;
+    $anchors[$key]=true;
+    return str_starts_with($key,'week:') ? 'weekly_anchor' : 'daily_anchor';
+}
+
+// Inputs are validated canonical decimal strings, including unsigned 64-bit TXGs.
+function zfsas_compare_decimal(string $a,string $b): int
+{
+    return strlen($a)<=>strlen($b) ?: strcmp($a,$b);
+}
+
+/** Order a single dataset's history without losing snapshot keys. */
+function zfsas_order_snapshot_history(array &$rows, string $field): void
+{
+    // Written refers to the immediately preceding snapshot. Presentation
+    // sorting (wall clock then name) cannot establish that relationship.
+    $txgs=[];
+    foreach ($rows as $row) {
+        $txg=(string)($row[$field] ?? '');
+        if (!preg_match('/^[1-9][0-9]{0,19}$/D',$txg)
+            || zfsas_compare_decimal($txg,'18446744073709551615') > 0 || isset($txgs[$txg])) {
+            throw new InvalidArgumentException('Cannot establish snapshot creation order. Refresh the inventory.');
+        }
+        $txgs[$txg]=true;
+    }
+    uasort($rows,static fn($a,$b)=>zfsas_compare_decimal($b[$field],$a[$field]));
+}
+
 function zfsas_sm_cleanup_plan(array $rows, $mode, array $config, $now = null, $managedOnly = true)
 {
     $now = $now ?? time();
-    $rows = zfsas_sm_filter_rows($rows, ['sort' => 'creation', 'direction' => 'desc'], $now);
-    $all = (int) $config['KEEP_ALL_FOR_DAYS'] * 86400;
-    $daily = (int) $config['KEEP_DAILY_UNTIL_DAYS'] * 86400;
-    $weekly = (int) $config['KEEP_WEEKLY_UNTIL_DAYS'] * 86400;
-    $newest = null; $anchor = null; $days = []; $weeks = []; $plan = [];
+    if ($mode!=='zero_change') $days=zfsas_retention_days($config);
+    zfsas_order_snapshot_history($rows,'createtxg');
+    $newest = null; $anchor = null; $anchors = []; $plan = [];
     foreach ($rows as $row) {
         $reason = ''; $candidate = false;
         $inScope = !$managedOnly || $row['origin'] === 'auto';
@@ -17,17 +57,16 @@ function zfsas_sm_cleanup_plan(array $rows, $mode, array $config, $now = null, $
             elseif ($row['writtenBytes'] === 0) { $anchor = $row['identity']; $reason = 'Required zero-written run anchor'; }
             else { $anchor = null; $reason = $row['writtenBytes'] === null ? 'Unknown Written value' : 'Written is not zero'; }
         } else {
-            $age = $now - $row['createdEpoch'];
-            if ($age > $weekly) { $candidate = true; $reason = 'Older than configured weekly retention window'; }
-            elseif ($age > $daily) {
-                $key = zfsas_sm_retention_week($row['createdEpoch']);
-                $candidate = isset($weeks[$key]); $weeks[$key] = true;
-                $reason = $candidate ? 'Duplicate in configured weekly retention window' : 'Required weekly retention anchor';
-            } elseif ($age > $all) {
-                $key = date('Y-m-d', $row['createdEpoch']);
-                $candidate = isset($days[$key]); $days[$key] = true;
-                $reason = $candidate ? 'Duplicate in configured daily retention window' : 'Required daily retention anchor';
-            } else { $reason = 'Within configured keep-all window'; }
+            $decision = zfsas_retention_reason($row['createdEpoch'],$now,$days,$anchors);
+            $candidate = in_array($decision,['age_window','weekly_consolidation','daily_consolidation'],true);
+            $reason = match ($decision) {
+                'age_window'=>'Older than configured weekly retention window',
+                'weekly_consolidation'=>'Duplicate in configured weekly retention window',
+                'daily_consolidation'=>'Duplicate in configured daily retention window',
+                'weekly_anchor'=>'Required weekly retention anchor',
+                'daily_anchor'=>'Required daily retention anchor',
+                'recent'=>'Within configured keep-all window'
+            };
         }
         $protection = zfsas_sm_exclusion('delete', $row);
         if ($protection !== '') { $candidate = false; $reason = $protection . ($reason !== '' ? '; ' . $reason : ''); }

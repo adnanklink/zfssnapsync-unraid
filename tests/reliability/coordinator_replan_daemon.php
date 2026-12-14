@@ -35,7 +35,7 @@ unset($journal);
 $new = str_replace('tank/old', 'tank/new', $old);
 file_put_contents($dir . '/zfs_snapsync.conf', $new);
 @mkdir('/usr/local/sbin', 0755, true);
-file_put_contents('/usr/local/sbin/zfs_snapsync', '#!/bin/bash' . "\n" . 'cat "$CONFIG_FILE" >> /tmp/replan-executed' . "\n");
+file_put_contents('/usr/local/sbin/zfs_snapsync', '#!/bin/bash' . "\n" . 'cat "$CONFIG_FILE" >> /tmp/replan-executed' . "\n" . 'php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php coverage 1 0 1 1 0 0 0 0' . "\n");
 chmod('/usr/local/sbin/zfs_snapsync', 0755);
 $process = proc_open([PHP_BINARY, $plugin . '/php/coordinator-daemon.php'], [0 => ['file', '/dev/null', 'r'],
     1 => ['file', '/tmp/replan-daemon.log', 'a'], 2 => ['file', '/tmp/replan-daemon.log', 'a']], $pipes);

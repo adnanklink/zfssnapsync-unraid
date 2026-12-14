@@ -19,6 +19,75 @@ function zfsas_retirement_load(string $token): array
     if(is_link($path)||!is_file($path))throw new InvalidArgumentException('Retirement session is unavailable after reboot. Inspect the dataset and select its destinations again.');
     return json_decode(file_get_contents($path),true,64,JSON_THROW_ON_ERROR);
 }
+/** Freeze reference exclusions once, before displaying any page. An expired
+ * reference can never add a deletion to an existing approval. */
+function zfsas_retirement_freeze(ZfsasCoordinatorState $journal,array $session,array $run): array
+{
+    $baseline=['version'=>1,'run'=>$run['id'],'revision'=>$session['savedRevision'],'expires'=>$session['expires'],
+        'total'=>0,'selected'=>0,'eligible'=>0,'targets'=>[],'protected'=>[]];
+    foreach ($run['tasks'] as $id) {
+        $capture=zfsas_retirement_review_capture($id);
+        $baseline['targets'][$id]=['digest'=>hash('sha256',json_encode($capture,JSON_THROW_ON_ERROR)),
+            'start'=>$baseline['total'],'count'=>count($capture['rows'])];
+        foreach ($capture['rows'] as $row) {
+            $owners=$journal->deletionReferenceOwners($row['snapshot'],$row['guid'],$capture['target']['endpoint']);
+            $baseline['total']++;
+            if ($owners) {
+                $baseline['protected'][$row['key']]='Protected by operation '.implode(', ',array_slice($owners,0,3)).'. Resolve recovery before cleanup.';
+            } elseif ($row['reason']==='') {
+                $baseline['eligible']++;
+                if ($row['selected']) $baseline['selected']++;
+            }
+        }
+    }
+    $baseline['id']=hash('sha256',json_encode($baseline,JSON_THROW_ON_ERROR));
+    zfsas_retirement_store($session+['baseline'=>$baseline]);
+    return $baseline;
+}
+
+function zfsas_retirement_captured_target(array $baseline,string $id): array
+{
+    $capture=zfsas_retirement_review_capture($id);
+    if (!hash_equals($baseline['targets'][$id]['digest'],hash('sha256',json_encode($capture,JSON_THROW_ON_ERROR)))) {
+        throw new InvalidArgumentException('Reviewed target changed. Inspect again.');
+    }
+    return $capture;
+}
+
+function zfsas_retirement_status(ZfsasCoordinatorState $journal,array $session,int $offset): array
+{
+    $run=$journal->state['runs'][$session['deleteRun'] ?? $session['reviewRun'] ?? ''] ?? null;
+    $result=$session;
+    unset($result['baseline']);
+    $result['run']=$run?array_intersect_key($run,array_flip(['id','state','createdAt','finishedAt'])):null;
+    $result+=['offset'=>$offset,'tasks'=>[],'rows'=>[],'total'=>0,'selected'=>0,'eligible'=>0,
+        'taskCounts'=>[],'taskTotal'=>count($run['tasks'] ?? [])];
+    foreach ($run['tasks'] ?? [] as $i=>$id) {
+        $task=$journal->state['tasks'][$id];
+        $result['taskCounts'][$task['state']]=($result['taskCounts'][$task['state']] ?? 0)+1;
+        if ($i >= $offset && $i < $offset+50) {
+            $result['tasks'][]=['dataset'=>$task['dataset'],'state'=>$task['state'],'message'=>$task['result']['message'] ?? ''];
+        }
+    }
+    if (isset($session['deleteRun']) || ($run['state'] ?? '')!=='complete') return $result;
+    $baseline=$session['baseline'] ?? zfsas_retirement_freeze($journal,$session,$run);
+    $result['reviewId']=$baseline['id'];
+    foreach (['total','selected','eligible'] as $key) $result[$key]=$baseline[$key];
+    foreach ($baseline['targets'] as $id=>$part) {
+        if ($offset >= $part['start']+$part['count'] || $offset+50 <= $part['start']) continue;
+        $capture=zfsas_retirement_captured_target($baseline,$id);
+        $target=$capture['target'];
+        foreach (array_slice($capture['rows'],max(0,$offset-$part['start']),50-count($result['rows'])) as $row) {
+            if (isset($baseline['protected'][$row['key']])) {
+                $row['reason']=$baseline['protected'][$row['key']];
+                $row['selected']=false;
+            }
+            $result['rows'][]=$row+array_intersect_key($target,array_flip(['dataset','role','transport']));
+        }
+    }
+    return $result;
+}
+
 /** Conservative active-work scan: mixed-scope work is never canceled implicitly. */
 function zfsas_retirement_busy(ZfsasCoordinatorState $journal,array $targets): array
 {
@@ -53,7 +122,7 @@ function zfsas_retirement_request(ZfsasCoordinatorState $journal,array $request,
                 if(in_array($job['id'],array_column($session['jobs'],'id'),true))continue;
                 if(($target['transport']===$job['transport']&&zfsas_retirement_overlap($target['dataset'],$job['destination']))||($target['transport']==='local'&&zfsas_retirement_overlap($target['dataset'],$job['source'])))throw new InvalidArgumentException('Explicit destination is still used by job '.$job['id'].'.');
             }
-            if($target['transport']==='local')foreach(explode(',',$pair['auto']['DATASETS'] ?? '') as $entry){$configured=preg_replace('/:[^:]*$/','',trim($entry));if($configured!==''&&($configured===$target['dataset']||str_starts_with($target['dataset'],$configured.'/')))throw new InvalidArgumentException('Explicit destination remains managed by Automatic snapshots.');}
+            if($target['transport']==='local')foreach(explode(',',$pair['auto']['DATASETS'] ?? '') as $entry){$configured=preg_replace('/:[^:]*$/','',trim($entry));if($configured!==''&&$configured===$target['dataset'])throw new InvalidArgumentException('Explicit destination remains managed by Automatic snapshots.');}
             $session['targets'][]=$target+['role'=>'destination'];
         }
         $unique=[];foreach($session['targets'] as $target)$unique[$target['transport'].'|'.$target['dataset']]=$target;$session['targets']=array_values($unique);
@@ -61,6 +130,9 @@ function zfsas_retirement_request(ZfsasCoordinatorState $journal,array $request,
         return $session+['busy'=>zfsas_retirement_busy($journal,$session['targets'])];
     }
     $session=zfsas_retirement_load((string)($request['token'] ?? ''));
+    $baseline=$session['baseline'] ?? null;
+    if($action==='retirement_status') return zfsas_retirement_status($journal,$session,max(0,(int)($request['offset'] ?? 0)));
+    unset($session['baseline']);
     if($action==='retirement_stop'){
         if(!empty($session['saved'])){
             foreach($session['stoppingRuns'] ?? [] as $runId)if($executor&&isset($journal->state['runs'][$runId])&&!ZfsasCoordinatorState::terminal($journal->state['runs'][$runId]['state']))$executor->cancel($runId);
@@ -101,13 +173,13 @@ function zfsas_retirement_request(ZfsasCoordinatorState $journal,array $request,
         if(isset($session['reviewRun']) && isset($journal->state['runs'][$session['reviewRun']]) && !ZfsasCoordinatorState::terminal($journal->state['runs'][$session['reviewRun']]['state']))return $session;
         $tasks=[];
         foreach($session['targets'] as $index=>$target)$tasks['target-'.$index]=['kind'=>'prepare','dataset'=>$target['dataset'],'parameters'=>[
-            'phase'=>'retirement_review','revision'=>$pair['revision'],'target'=>$target,'connection'=>$target['transport']==='ssh'?zfsas_receiver_connection_capture($pair['send']):[],
-            'prefixes'=>array_merge([$pair['auto']['PREFIX']],zfsas_known_send_prefixes('/boot/config/plugins/zfs.snapsync'))]];
+            'phase'=>'retirement_review','revision'=>$pair['revision'],'target'=>$target,'source'=>$session['dataset'],'connection'=>$target['transport']==='ssh'?zfsas_receiver_connection_capture($pair['send']):[],
+            'prefixes'=>array_merge([$pair['auto']['PREFIX']],zfsas_known_send_prefixes('/boot/config/plugins/zfs.snapsync',$pair))]];
         $receipt=$journal->submit('retirement-review-'.$session['token'].'-'.bin2hex(random_bytes(4)),['manual'=>true,'revision'=>$pair['revision'],'tasks'=>$tasks],$now);
         $session['reviewRun']=$receipt['runId'];$session['expires']=$now+300;$session['state']='reviewing';zfsas_retirement_store($session);return $session;
     }
     if($action==='retirement_abandon'){
-        if(empty($request['confirm'])||($session['expires'] ?? 0)<$now||$pair['revision']!==($session['savedRevision'] ?? ''))throw new InvalidArgumentException('Review expired or settings changed.');
+        if(empty($request['confirm'])||($session['expires'] ?? 0)<=$now||$pair['revision']!==($session['savedRevision'] ?? ''))throw new InvalidArgumentException('Review expired or settings changed.');
         $review=$journal->state['runs'][$session['reviewRun'] ?? ''] ?? null;
         if(!$review||$review['state']!=='complete')throw new InvalidArgumentException('Every receiver must be inspected without an unresolved receive before abandoning recovery.');
         $targets=[];foreach($review['tasks'] as $id)$targets[]=zfsas_retirement_review_capture($id)['target'];
@@ -130,38 +202,52 @@ function zfsas_retirement_request(ZfsasCoordinatorState $journal,array $request,
         if(!$resolved)throw new InvalidArgumentException('No recovery references belong solely to these retired jobs. Resolve other operations separately.');
         $journal->state['version']=max(9,$journal->state['version']);
         foreach($resolved as $id){$journal->state['runs'][$id]['recoveryResolvedBy']='retirement:'.$session['token'];$journal->state['runs'][$id]['retirementAbandonedAt']=$now;}
-        $journal->commit();return ['resolved'=>$resolved,'message'=>'Recovery for the reviewed retired jobs was explicitly abandoned. Historical outcomes remain recorded.'];
-    }
-    if($action==='retirement_status'){
-        $result=$session;$run=$journal->state['runs'][$session['deleteRun'] ?? $session['reviewRun'] ?? ''] ?? null;
-        $result['run']=$run?array_intersect_key($run,array_flip(['id','state','createdAt','finishedAt'])):null;
-        $result['tasks']=[];$rows=[];
-        foreach($run['tasks'] ?? [] as $id){
-            $task=$journal->state['tasks'][$id];
-            $result['tasks'][]=['dataset'=>$task['dataset'],'state'=>$task['state'],'message'=>$task['result']['message'] ?? ''];
-            if(!isset($session['deleteRun'])&&$task['state']==='complete'){
-                $capture=zfsas_retirement_review_capture($id);
-                foreach($capture['rows'] as $row){$owners=$journal->deletionReferenceOwners($row['snapshot'],$row['guid'],$capture['target']['endpoint']);if($owners){$row['reason']='Protected by operation '.implode(', ',$owners).'. Resolve recovery before cleanup.';$row['selected']=false;}$rows[]=$row+['dataset'=>$task['dataset'],'role'=>$capture['target']['role'],'transport'=>$capture['target']['transport']];}
-            }
-        }
-        $offset=max(0,(int)($request['offset'] ?? 0));$result['total']=count($rows);$result['eligible']=count(array_filter($rows,static fn($row)=>$row['reason']===''));$result['selected']=count(array_filter($rows,static fn($row)=>$row['selected']));$result['rows']=array_slice($rows,$offset,50);$result['offset']=$offset;$result['taskCounts']=array_count_values(array_column($result['tasks'],'state'));$result['taskTotal']=count($result['tasks']);$result['tasks']=array_slice($result['tasks'],$offset,50);
-        return $result;
+        $journal->commit();
+        unset($session['reviewRun']);
+        zfsas_retirement_store($session);
+        return ['resolved'=>$resolved,'message'=>'Recovery for the reviewed retired jobs was explicitly abandoned. Historical outcomes remain recorded.'];
     }
     if($action==='retirement_submit'){
         if(isset($session['deleteRun']))return $session;
-        if(empty($request['confirm'])||($session['expires'] ?? 0)<$now||$pair['revision']!==($session['savedRevision'] ?? ''))throw new InvalidArgumentException('Cleanup review expired or settings changed. Review again.');
+        if(empty($request['confirm'])||($session['expires'] ?? 0)<=$now||$pair['revision']!==($session['savedRevision'] ?? ''))throw new InvalidArgumentException('Cleanup review expired or settings changed. Review again.');
         $review=$journal->state['runs'][$session['reviewRun'] ?? ''] ?? null;
         if(!$review||$review['state']!=='complete')throw new InvalidArgumentException('All source and destination inspections must complete.');
         if(zfsas_retirement_busy($journal,$session['targets']))throw new InvalidArgumentException('Overlapping work started. Review after it finishes.');
         $excluded=$request['excluded'] ?? [];$included=$request['included'] ?? [];
         foreach([$excluded,$included] as $keys){if(!is_array($keys)||count($keys)>10000)throw new InvalidArgumentException('Selection exceeds request limit.');foreach($keys as $key)if(!is_string($key)||!preg_match('/^[a-f0-9]{64}$/D',$key))throw new InvalidArgumentException('Invalid snapshot selection.');}
-        $rows=[];$seen=[];$targetIdentities=[];
-        foreach($review['tasks'] as $id){$capture=zfsas_retirement_review_capture($id);$targetKey=$capture['target']['endpoint'].'|'.$capture['target']['datasetGuid'];if(isset($targetIdentities[$targetKey]))throw new InvalidArgumentException('Source or destination aliases resolve to the same dataset. Inspect distinct targets again.');$targetIdentities[$targetKey]=true;foreach($capture['rows'] as $row){$seen[$row['key']]=true;if(($row['selected']&&!in_array($row['key'],$excluded,true))||in_array($row['key'],$included,true)){
-            if($row['reason']!==''||$journal->deletionReferenceOwners($row['snapshot'],$row['guid'],$capture['target']['endpoint']))throw new InvalidArgumentException('Selected snapshot is still protected: '.$row['snapshot']);
-            $rows[]=[$capture['target'],$row];
-        }}}
-        if(array_diff(array_merge($excluded,$included),array_keys($seen)))throw new InvalidArgumentException('Selection does not belong to this review.');
-        if(!$rows)throw new InvalidArgumentException('Select at least one eligible snapshot.');
+        if (!$baseline || ($request['reviewId'] ?? '')!==$baseline['id'] || $baseline['run']!==$review['id']
+            || $baseline['revision']!==$pair['revision'] || $baseline['expires']!==$session['expires']) {
+            throw new InvalidArgumentException('The displayed selection is stale. Review snapshots again.');
+        }
+        $exclude=array_fill_keys($excluded,true);
+        $include=array_fill_keys($included,true);
+        if (!array_is_list($excluded) || !array_is_list($included) || count($exclude)!==count($excluded)
+            || count($include)!==count($included) || array_intersect_key($exclude,$include)) {
+            throw new InvalidArgumentException('Ambiguous selection changes.');
+        }
+        $rows=[];$targetIdentities=[];
+        foreach ($review['tasks'] as $id) {
+            $capture=zfsas_retirement_captured_target($baseline,$id);
+            $target=$capture['target'];
+            $targetKey=$target['endpoint'].'|'.$target['datasetGuid'];
+            if (isset($targetIdentities[$targetKey])) throw new InvalidArgumentException('Source or destination aliases resolve to the same dataset.');
+            $targetIdentities[$targetKey]=true;
+            foreach ($capture['rows'] as $row) {
+                $key=$row['key'];
+                if (isset($baseline['protected'][$key]) || $row['reason']!=='') continue;
+                if ($row['selected'] && isset($exclude[$key])) { unset($exclude[$key]); continue; }
+                if (!$row['selected'] && !isset($include[$key])) continue;
+                if (!$row['selected']) unset($include[$key]);
+                if ($journal->deletionReferenceOwners($row['snapshot'],$row['guid'],$target['endpoint'])) {
+                    throw new InvalidArgumentException('New protection detected. Review snapshots again.');
+                }
+                $rows[]=[$target,$row];
+                if(count($rows)>10000) throw new InvalidArgumentException('Select at most 10,000 snapshots at a time.');
+            }
+        }
+        if (!$rows || $exclude || $include || ($request['selectedCount'] ?? null)!==count($rows)) {
+            throw new InvalidArgumentException('Selection no longer matches the confirmed count. Review again.');
+        }
         usort($rows,static fn($a,$b)=>($a[0]['role']==='source')<=>($b[0]['role']==='source'));
         $tasks=[];$prior=null;
         foreach($rows as $index=>[$target,$row]){
@@ -179,7 +265,7 @@ function zfsas_retirement_request(ZfsasCoordinatorState $journal,array $request,
 function zfsas_retirement_review_capture(string $task): array
 {
     $path='/tmp/zfs-snapsync-coordinator/attempt-inputs/'.hash('sha256',$task).'.retirement-review.json';
-    if(is_link($path)||!is_file($path))throw new RuntimeException('Review inventory unavailable. Inspect again.');
+    if(is_link($path)||!is_file($path))throw new InvalidArgumentException('Review inventory unavailable. Inspect again.');
     return json_decode(file_get_contents($path),true,64,JSON_THROW_ON_ERROR);
 }
 function zfsas_retirement_command(array $task,string $root,string $revision): array

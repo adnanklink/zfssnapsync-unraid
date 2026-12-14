@@ -48,7 +48,7 @@ try{
     until(function(){try{rpc(['action'=>'status']);return true;}catch(Throwable $e){return false;}});
     foreach(['normal','held','changed','unbound','failure'] as $case){
         $id='delete-'.$case;$path=$inputs.'/'.$id.'.job';
-        check(zfsas_ops_write_job_file($path,['JOB_TYPE'=>'delete','JOB_ID'=>$id,'DATASET'=>'tank/data','SNAPSHOT'=>'tank/data@auto-'.$case,'SNAPSHOT_GUID'=>'123','SEND_CONFIG_HASH'=>$hash,'SEND_PROTECTED'=>'0','DELETE_SCOPE'=>'snapshot']),'Job capture failed');
+        check(zfsas_ops_write_job_file_unlocked($path,['JOB_TYPE'=>'delete','JOB_ID'=>$id,'DATASET'=>'tank/data','SNAPSHOT'=>'tank/data@auto-'.$case,'SNAPSHOT_GUID'=>'123','SEND_CONFIG_HASH'=>$hash,'SEND_PROTECTED'=>'0','DELETE_SCOPE'=>'snapshot']),'Job capture failed');
         if($case==='normal'){
             @mkdir(zfsas_ops_status_dir().'/delete-results',0775,true);
             file_put_contents(zfsas_ops_status_dir().'/delete-results/'.$id.'.result', "skipped\tStale compatibility projection\n");

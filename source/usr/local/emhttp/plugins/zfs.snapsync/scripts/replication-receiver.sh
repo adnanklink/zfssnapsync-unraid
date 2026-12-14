@@ -110,21 +110,10 @@ exec {mutex}>&-
 # Match the local plugin namespace when the receiver also runs SnapSync.
 # Incompatible permissions fail closed rather than creating a second namespace.
 ops=/tmp/zfs-snapsync-ops
-[[ ! -L "$ops" && ! -L "$ops/dataset-locks" ]] || fail 'Unsafe receiver lock directory.'
-mkdir -p "$ops/dataset-locks"
-gate_permissions() {
-  local path=$1 mode=$2
-  chmod "$mode" "$path" 2>/dev/null || true
-  if (( UID == 0 )); then
-    chown nobody "$path" 2>/dev/null || true
-    chgrp users "$path" 2>/dev/null || true
-  fi
-}
-gate_permissions "$ops" 0775
-gate_permissions "$ops/dataset-locks" 0775
+secure_dir "$ops"
+secure_dir "$ops/dataset-locks"
 [[ ! -L "$ops/auto-cleanup.lock" ]] || fail 'Unsafe receiver cleanup gate.'
-exec {auto}>"$ops/auto-cleanup.lock"
-gate_permissions "$ops/auto-cleanup.lock" 0660
+exec {auto}>>"$ops/auto-cleanup.lock"
 flock -n -s "$auto" || fail 'Receiver cleanup owns the datasets.'
 locks=()
 lock_mode=-x
@@ -133,8 +122,7 @@ while IFS= read -r ancestor; do
   key=$(printf '%s' "$ancestor" | sha256sum); key=${key%% *}
   path="$ops/dataset-locks/$key.lock"
   [[ ! -L "$path" ]] || fail 'Unsafe receiver dataset gate.'
-  exec {fd}>"$path"
-  gate_permissions "$path" 0660
+  exec {fd}>>"$path"
   flock -n "$lock_mode" "$fd" || fail 'Another operation owns the receiver dataset.'
   locks+=("$fd")
 done < <(ancestor=$dataset; while :; do printf '%s\n' "$ancestor"; [[ "$ancestor" == */* ]] || break; ancestor=${ancestor%/*}; done | sort -u)

@@ -1,5 +1,22 @@
 # Production readiness implementation
 
+## Current status, 14 December 2026
+
+**Host qualification is pending.** The [published package record](releases/2026.12.14.01.json)
+is experimental and includes the [audit remediation](../AUDIT_REMEDIATION.md).
+Read the [operator warning](../README.md) before updating.
+
+For a new candidate, use a fresh version and preserve the exact tested bytes.
+Follow [host acceptance](host-acceptance.md) for the required runner groups,
+individual scenarios, review data, final inventories and measured soak.
+Revalidate flash ownership, the WebGUI execution account and service restoration
+on both Unraid versions. Fixture results alone cannot qualify a release.
+
+## Historical implementation plan
+
+The following milestones record the original development and verification work.
+Dates, branch names, suite counts and release statements refer to those milestones.
+
 Work begins from `23ce3ae`, release `2026.09.26.02`, on `feat/production-readiness`.
 Each numbered task receives a separate commit. Generated artifacts are last and
 remain separate from source. This record is not a release acceptance certificate.
@@ -37,7 +54,7 @@ read-only flash tracing, 10,000-snapshot/task scale and a 48-hour soak. Test the
 packaged candidate on Unraid 6.12.0 and the recorded stable 7.x release, plus a
 separate Linux receiver. Inspect keyboard flows, light/dark and narrow/desktop
 screenshots, and WebGUI access from another host. Promote the exact accepted
-package bytes. Missing or skipped host evidence blocks publication.
+package bytes. Missing or skipped host evidence blocks production qualification.
 
 ## Task 1 verification
 
@@ -54,8 +71,10 @@ real-ZFS and dedicated-host acceptance are not claimed by this CI baseline.
 Candidate generation is manual and read-only to GitHub; it never commits or
 publishes a package. CI runs the isolated suite inventory and package regressions.
 The `package` check on main-targeting PRs and main requires
-`scripts/verify-promotion.sh`: matching source bytes, canonical modes, links,
-root ownership, production URLs, checksums and passing acceptance evidence.
+`scripts/verify-promotion.sh` to check source bytes, canonical modes, links,
+root ownership, production URLs, checksums and the versioned release record.
+An experimental record must explicitly declare pending host acceptance and
+match both inputs and package. Production releases require passing evidence.
 Require the `tests` and `package` checks in branch protection before final merge;
 remote protection settings have not yet been changed or certified.
 
@@ -65,14 +84,17 @@ regression tests. Archive permissions are canonical Git-style 0755/0644 (0777
 for symlinks), independent of developer checkout umask. The accepted candidate
 must be retained and promoted unchanged, not rebuilt after the evidence commit.
 
-The eventual `docs/releases/<VERSION>.json` record must contain `version`,
+The production `docs/releases/<VERSION>.json` record must contain `version`,
 `status: passed`, `inputDigest` (from `verify-acceptance.py --digest`), and
 `packageSha256`. Its `checks` map requires ci, local-zfs, ssh-zfs, cleanup,
 replanning, lifecycle, flash, scale, webgui and soak. Each contains `status`, a
-repository-relative `evidence` path and its SHA-256; soak also contains elapsed
+distinct repository-relative `evidence` path and its SHA-256. Soak also contains elapsed
 `seconds` of at least 172800. `platforms` records passing versioned
 unraidMinimum (6.12.0), unraidCurrent (7.x), and linuxReceiver acceptance.
-No such passing record is created until those tests actually finish.
+The verifier checks full suite inventories and log contents, named host
+reviewers and observations, snapshot counts, measured work and final inventories.
+See the [evidence format](host-acceptance.md#evidence-format) for required fields.
+No passing record is created until those tests actually finish.
 
 ## Task 3 verification
 

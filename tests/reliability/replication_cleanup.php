@@ -18,5 +18,9 @@ $other=$inspection;$other['references'][]=['snapshot'=>'another/dataset@base','g
 check(!zfsas_replication_cleanup($request,$other,$policy,$read,20000000),'Shared GUID reference not protected');
 reject(fn()=>zfsas_replication_cleanup($request,$inspection,$policy,fn($args)=>$args[0]==='get'?'21':$rows,20000000));
 reject(fn()=>zfsas_replication_cleanup($request,$inspection,$policy,fn($args)=>$args[0]==='get'?'20':str_replace("\t0\t-","\t-\t-",$rows),20000000));
+foreach (['9','0','09'] as $ambiguous) {
+    $invalid=str_replace("\t7\t","\t$ambiguous\t",$rows);
+    reject(fn()=>zfsas_replication_cleanup($request,$inspection,$policy,fn($args)=>$args[0]==='get'?'20':$invalid,20000000));
+}
 check(zfsas_replication_cleanup($request,['mode'=>'full'],$policy,$read)===[],'New receiver invented cleanup targets');
 echo "PASS: native retention exact scope, newest/base/shared GUID protection, holds/clones, zero-used candidates and receiver replacement rejection\n";

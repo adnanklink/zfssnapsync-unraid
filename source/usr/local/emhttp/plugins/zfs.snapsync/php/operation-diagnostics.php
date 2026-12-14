@@ -72,8 +72,19 @@ function zfsas_operation_problem(array $tasks): ?array
         'phase'=>$p['phase'] ?? $task['phase'] ?? $task['kind'],'failedCount'=>count($failures),
         'diagnostic'=>$diagnostic, 'diagnosticAvailable'=>$diagnostic!==''];
 }
-function zfsas_operation_detail(ZfsasCoordinatorState $journal,string $id,int $offset=0,string $stage="",int $stageOffset=0): array
+function zfsas_operation_detail(ZfsasCoordinatorState $journal,string $id,int|string $offset=0,string $stage="",int $stageOffset=0): array
 {
+    $backward=false;
+    if (is_string($offset) && str_starts_with($offset,'before-')) {
+        $backward=true;
+        $offset=substr($offset,7);
+    }
+    if (!$backward && ($offset===-1 || $offset==='-1' || $offset==='latest')) {
+        $backward=true;
+        $offset=PHP_INT_MAX;
+    } elseif (!preg_match('/^[0-9]{1,8}$/D',(string)$offset)) {
+        throw new InvalidArgumentException('Invalid job history cursor.');
+    }
     $run=$journal->state['runs'][$id] ?? null;
     if(!$run)throw new InvalidArgumentException('Job history is unavailable for this boot.');
     $tasks=[];foreach($run['tasks'] as $taskId)$tasks[]=$journal->state['tasks'][$taskId];
@@ -95,20 +106,29 @@ function zfsas_operation_detail(ZfsasCoordinatorState $journal,string $id,int $o
             'message'=>zfsas_diagnostic_text($task['result']['message'] ?? ($task['state']==='canceled'?'Did not run: prerequisite work failed or the run was canceled.':'Waiting for prerequisites.')),'diagnostic'=>''];
     }
     usort($events,static fn($a,$b)=>$a['at']<=>$b['at'] ?: strcmp($a['taskId'],$b['taskId']));
-    $withOutput=static function(array $event) use ($journal): array {
-        if (isset($event['attemptId'])) { $event['output']=zfsas_diagnostic_text($journal->attemptOutput($event['attemptId']),66000); }
-        return $event;
-    };
-    if($offset<0){
-        $offset=count($events);$tailBytes=0;$tailCount=0;
-        while($offset>0 && $tailCount<200){$size=strlen(json_encode($withOutput($events[$offset-1]),JSON_THROW_ON_ERROR));if($tailBytes+$size>120000)break;$offset--;$tailCount++;$tailBytes+=$size;}
-    }else $offset=max(0,$offset);$page=[];$bytes=0;
-    foreach(array_slice($events,$offset,200) as $event){
-        $event=$withOutput($event);
-        $size=strlen(json_encode($event,JSON_THROW_ON_ERROR));if($bytes+$size>120000)break;$page[]=$event;$bytes+=$size;}
-    $next=$offset+count($page);
+    // A byte-limited page may contain far fewer than 200 rows. Walk back
+    // from the first entry shown instead of guessing the preceding page size.
+    $total=count($events);
+    $boundary=min($total,(int)$offset);
+    $index=$backward ? $boundary-1 : $boundary;
+    $page=[]; $bytes=0;
+    while (isset($events[$index]) && count($page)<200) {
+        $event=$events[$index];
+        if (isset($event['attemptId'])) $event['output']=zfsas_diagnostic_text($journal->attemptOutput($event['attemptId']),66000);
+        $size=strlen(json_encode($event,JSON_THROW_ON_ERROR));
+        if ($bytes+$size>120000) {
+            if (!$page) throw new InvalidArgumentException('The log entry exceeds the display limit.');
+            break;
+        }
+        $page[]=$event;
+        $bytes+=$size;
+        $index+=$backward ? -1 : 1;
+    }
+    if ($backward) $page=array_reverse($page);
+    $start=$backward ? $boundary-count($page) : $boundary;
+    $next=$start+count($page);
     return ['checklist'=>zfsas_operation_stages($tasks,$run['state'],$stage,$stageOffset),'runId'=>$id,'state'=>$run['state'],'problem'=>zfsas_operation_problem($tasks),'entries'=>$page,
-        'previousOffset'=>$offset>0?max(0,$offset-200):null,'nextOffset'=>$next<count($events)?$next:null,'total'=>count($events),'scope'=>'job','historyNotice'=>'Runtime history is lost after reboot. Older attempts may not have recorded worker output or ZFS diagnostics.'];
+        'previousOffset'=>$start>0?'before-'.$start:null,'nextOffset'=>$next<$total?$next:null,'total'=>$total,'scope'=>'job','historyNotice'=>'Runtime history is lost after reboot. Older attempts may not have recorded worker output or ZFS diagnostics.'];
 }
 
 function zfsas_replication_error_result(Throwable $error,string $outcome='validation_failure'): array

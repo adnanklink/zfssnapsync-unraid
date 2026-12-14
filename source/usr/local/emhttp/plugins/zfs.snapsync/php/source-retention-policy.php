@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/private-storage.php';
 /** Configuration is authorization; inventories and reviews remain in RAM. */
 function zfsas_source_policies(array $config): array
 {
@@ -31,9 +32,9 @@ function zfsas_source_binding(array $job,array $config=[]): string
     }
     return hash('sha256',json_encode($scope,JSON_THROW_ON_ERROR));
 }
-function zfsas_source_policy(array $config,array $job): array
+function zfsas_source_policy(array $config,array $job,?array $policies=null): array
 {
-    $policy=zfsas_source_policies($config)[$job['id']] ?? ['keep'=>0,'binding'=>'','datasets'=>[]];
+    $policy=($policies ?? zfsas_source_policies($config))[$job['id']] ?? ['keep'=>0,'binding'=>'','datasets'=>[]];
     try {$binding=zfsas_source_binding($job,$config);}catch(InvalidArgumentException $error){$binding=null;}
     if (!in_array($job['transport'] ?? 'local',['local','ssh'],true) || $policy['binding']!==$binding) { $policy['keep']=0; }
     return $policy;
@@ -51,11 +52,9 @@ function zfsas_source_review_path(string $token): string
 function zfsas_source_review_write(string $token,array $review): void
 {
     $path=zfsas_source_review_path($token);
-    if (!is_dir(dirname($path)) && !mkdir(dirname($path),0770,true)) { throw new RuntimeException('Cannot create RAM review storage.'); }
-    @chmod(dirname($path),0770);@chown(dirname($path),'nobody');@chgrp(dirname($path),'users');
+    zfsas_private_directory(dirname($path));
     $tmp=tempnam(dirname($path),'.review-');
     if ($tmp===false) { throw new RuntimeException('Cannot stage source retention review.'); }
-    @chmod($tmp,0660);@chown($tmp,'nobody');@chgrp($tmp,'users');
     try {
         if (file_put_contents($tmp,json_encode($review,JSON_THROW_ON_ERROR))===false || !rename($tmp,$path)) { throw new RuntimeException('Cannot publish source review.'); }
     } finally { if (is_file($tmp)) { unlink($tmp); } }
@@ -68,7 +67,7 @@ function zfsas_source_save(array $previous,array $jobs,array $choices,array $tok
     $oldJobs=function_exists('zfsas_send_parse_jobs')?array_column(zfsas_send_parse_jobs($previous['SEND_JOBS'] ?? ''),null,'id'):[];
     $old=zfsas_source_policies($previous);$result=[];
     foreach ($jobs as $job) {
-        $id=$job['id'];$prior=$old[$id] ?? ['keep'=>0,'binding'=>'','datasets'=>[]];
+        $id=$job['id'];$prior=isset($oldJobs[$id],$old[$id])?$old[$id]: ['keep'=>0,'binding'=>'','datasets'=>[]];
         // Omitted fields from older forms never introduce destructive authority.
         if (!array_key_exists($id,$choices)) { $result[$id]=$prior; continue; }
         $choice=(string)$choices[$id];
@@ -96,7 +95,7 @@ function zfsas_source_save(array $previous,array $jobs,array $choices,array $tok
             throw new InvalidArgumentException('Review source snapshots for '.$job['source'].' before enabling or reducing retention.');
         }
         $path=zfsas_source_review_path($token);
-        $review=is_link($path)?null:json_decode((string)@file_get_contents($path),true);
+        $review=(is_link($path) || !is_file($path) || fileowner($path)!==0 || (fileperms($path)&0022) || is_link(dirname($path)) || fileowner(dirname($path))!==0 || (fileperms(dirname($path))&0022))?null:json_decode((string)@file_get_contents($path),true);
         if (!$review || ($review['state'] ?? '')!=='ready' || ($review['expires'] ?? 0)<time()
             || ($review['revision'] ?? '')!==$revision || ($review['binding'] ?? '')!==$binding || ($review['keep'] ?? null)!==$keep) {
             throw new InvalidArgumentException('Source retention review expired or settings changed. Review again.');

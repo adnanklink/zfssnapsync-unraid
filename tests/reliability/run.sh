@@ -21,6 +21,7 @@ php tests/reliability/coordinator_scale.php
 php tests/reliability/lifecycle_ownership.php
 php tests/reliability/replication_recovery.php
 php tests/reliability/pause_schedule.php
+php tests/reliability/legacy_send_control.php
 php tests/reliability/interface_settings.php
 php tests/reliability/attention.php
 php tests/reliability/settings_endpoints.php

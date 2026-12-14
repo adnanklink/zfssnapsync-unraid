@@ -36,7 +36,7 @@ jobs:
           python3 tests/reliability/release_acceptance.py
       - name: Verify deterministic candidate packaging
         run: bash tests/reliability/package_build.sh
-      - name: Verify production promotion
+      - name: Verify publication identity and enforce production or experimental evidence policy
         if: github.ref == 'refs/heads/main' || github.base_ref == 'main'
         env:
           PROMOTION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

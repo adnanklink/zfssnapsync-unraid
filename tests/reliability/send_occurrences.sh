@@ -2,45 +2,46 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/source/usr/local/emhttp/plugins/zfs.snapsync/scripts/ops-queue-lib.sh"
-fixture="$(mktemp -d)"
-trap 'rm -rf "$fixture"' EXIT
-OPS_ROOT="$fixture/ops"; OPS_STATUS_DIR="$OPS_ROOT/status"; OPS_JOBS_DIR="$OPS_ROOT/jobs"; CONFIG_DIR="$fixture/config"
-mkdir -p "$OPS_STATUS_DIR" "$OPS_JOBS_DIR" "$CONFIG_DIR"
-ops_apply_owner() { :; }
-schedule=abcdef123456
-declare -A failed=([JOB_ID]=failed-run [JOB_TYPE]=send [JOB_MODE]=scheduled [SCHEDULE_JOB_ID]="$schedule" [STATE]=failed [WINDOW_KEY]=100)
-job_write "$OPS_JOBS_DIR/failed.job" failed
-! schedule_job_blocked "$schedule"
-schedule_window_exists "$schedule" 100
-record_accepted_schedule_window "$schedule" 100
-# Runtime history clearing does not restore execution authority for this window.
-rm "$OPS_JOBS_DIR/failed.job"
-schedule_window_exists "$schedule" 100
-schedule_window_exists "$schedule" 99
-! schedule_window_exists "$schedule" 200
-failed[REVISION]=0; failed[STATE]=running; job_write "$OPS_JOBS_DIR/running.job" failed
-schedule_job_blocked "$schedule"
-failed[STATE]=canceling; job_write "$OPS_JOBS_DIR/running.job" failed
-schedule_job_blocked "$schedule"
-failed[STATE]=failed; job_write "$OPS_JOBS_DIR/running.job" failed
-! schedule_job_blocked "$schedule"
-mkdir -p "$CONFIG_DIR/send-control/paused"; touch "$CONFIG_DIR/send-control/paused/$schedule"
-schedule_job_blocked "$schedule"
-echo 'PASS: exhausted send occurrence stays accepted after history clearing; next occurrence is allowed; active runs and persistent pauses block admission'
-# Legacy admission must not probe or recreate SSH jobs after native cutover.
-rm "$CONFIG_DIR/send-control/paused/$schedule" "$OPS_JOBS_DIR/running.job"
-SCHEDULE_JOB_IDS=("$schedule")
-SCHEDULE_FREQUENCY["$schedule"]=6h
-# Both native transports' timing is tested through the coordinator in PHP.
-SCHEDULE_TRANSPORT["$schedule"]=ssh
-SEND_SCHEDULE_SPECS='{"abcdef123456":{"version":1,"kind":"interval","seconds":21600,"anchor":1000}}'
-scheduled_send_job_zfs_actionable() { printf -v "$2" unavailable; printf 'probe\n' >> "$fixture/readiness"; return 1; }
-log() { :; }
-load_schedule_state() { SCHEDULE_LAST_COMPLETED_WINDOW=(); }
-enqueue_scheduled_send_jobs_due 1000
-[[ ! -e "$fixture/readiness" ]]
-enqueue_scheduled_send_jobs_due 22599
-[[ ! -e "$fixture/readiness" ]]
-enqueue_scheduled_send_jobs_due 22600
-[[ ! -e "$fixture/readiness" ]]
-echo 'PASS: retired SSH admission never probes or recreates a native occurrence'
+# No legacy transport can create a second occurrence, even with an old config.
+if declare -F enqueue_scheduled_send_jobs_due || declare -F enqueue_scheduled_prepare_job; then
+  echo 'Obsolete scheduler is still available.' >&2
+  exit 1
+fi
+echo 'PASS: no Bash scheduled send admission'
+
+# Draining the old queue must use the same job grammar and decimal sizes as
+# the coordinator, including old five-field records and a legacy frequency.
+SEND_JOBS='aaaaaaaaaaaa|tank/a|backup/a|15m|010GB;bbbbbbbbbbbb|tank/b|backup/b|12h|08G|1|SSH;cccccccccccc|tank/c|backup/c|7d|0T|0|local'
+SEND_JOBS+=';dddddddddddd|tank/d|backup/d|6h|16777216T;aaaaaaaaaaaa|tank/new|backup/new|1d|1G;malformed'
+SEND_JOBS+=';eeeeeeeeeeee|tank/e|backup//e|1d|20G;ffffffffffff|tank/f|backup/f|1d|10G|invalid|local'
+SEND_JOBS+=';123456789abc|tank/g|backup|1d|1G;123456789abd|tank/h|tank/h/sub|6h|1G|0|ssh'
+SEND_JOBS+=';123456789abe|tank/i|backup/i|6h|64M|0|spiped'
+parse_send_jobs_config
+[[ ${#SCHEDULE_JOB_IDS[@]} == 4 ]]
+[[ ${SCHEDULE_SOURCE_ROOT[aaaaaaaaaaaa]} == tank/a && ${SCHEDULE_THRESHOLD_BYTES[aaaaaaaaaaaa]} == 10737418240 ]]
+[[ ${SCHEDULE_TRANSPORT[aaaaaaaaaaaa]} == local && ${SCHEDULE_INCLUDE_CHILDREN[aaaaaaaaaaaa]} == 0 ]]
+[[ ${SCHEDULE_DEST_ROOT[bbbbbbbbbbbb]} == backup/b && ${SCHEDULE_THRESHOLD_BYTES[bbbbbbbbbbbb]} == 8589934592 ]]
+[[ ${SCHEDULE_TRANSPORT[bbbbbbbbbbbb]} == ssh && ${SCHEDULE_INCLUDE_CHILDREN[bbbbbbbbbbbb]} == 1 ]]
+[[ ${SCHEDULE_THRESHOLD_BYTES[cccccccccccc]} == 0 && ${SCHEDULE_TRANSPORT[123456789abe]} == spiped ]]
+[[ ${SCHEDULE_PREFIX[aaaaaaaaaaaa]} == snapsync-send-aaaaaaaaaaaa- ]]
+php() { printf '111111111111\ttank/fake\tbackup/fake\t1\t0\tlocal\n'; return 1; }
+if parse_send_jobs_config; then echo 'Failed reader accepted.' >&2; exit 1; fi
+unset -f php
+[[ ${#SCHEDULE_JOB_IDS[@]} == 0 && ${#SCHEDULE_THRESHOLD_BYTES[@]} == 0 ]]
+SEND_JOBS='aaaaaaaaaaaa|tank/a|backup/a|1d|16777216T'
+parse_send_jobs_config
+[[ ${#SCHEDULE_JOB_IDS[@]} == 0 ]]
+echo 'PASS: legacy job decoding preserves valid siblings and decimal bytes, rejects overflow and discards partial output'
+SEND_KEEP_ALL_FOR_DAYS=010
+SEND_KEEP_DAILY_UNTIL_DAYS=030
+SEND_KEEP_WEEKLY_UNTIL_DAYS=0183
+validate_send_retention
+[[ $(send_retention_keep_all_seconds) == 864000 && $(send_retention_keep_daily_until_seconds) == 2592000 ]]
+[[ $(send_retention_keep_weekly_until_seconds) == 15811200 ]]
+for SEND_KEEP_ALL_FOR_DAYS in 08x 18446744073709551617 0 030 31; do
+  if validate_send_retention; then echo 'Invalid retention accepted.' >&2; exit 1; fi
+done
+SEND_PREP_EXTRA_WORKERS=000
+zfsas_decimal_setting SEND_PREP_EXTRA_WORKERS 0 64
+[[ $SEND_PREP_EXTRA_WORKERS == 0 ]]
+echo 'PASS: canonical decimal retention and worker limits, range and order guards'

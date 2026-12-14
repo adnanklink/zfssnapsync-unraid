@@ -1,12 +1,13 @@
 <?php
 require __DIR__ . '/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/coordinator-executor.php';
 require __DIR__ . '/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/coordinator-auto-admission.php';
+require_once __DIR__ . '/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/config-service.php';
 function check($value, $message) { if (!$value) { throw new RuntimeException($message); } }
 $root = '/tmp/zfsas-replan-' . bin2hex(random_bytes(8));
 $journal = new ZfsasCoordinatorState($root);
 $schedule = ['version' => 1, 'kind' => 'interval', 'seconds' => 420, 'anchor' => 100];
 $config = ['revision' => 'new', 'rawAuto' => "DATASETS=\"tank/new:1G\"\n", 'rawSend' => '',
-    'prefixHistory' => 'send-', 'auto' => ['DATASETS' => 'tank/new:1G'], 'schedule' => $schedule];
+    'prefixHistory' => 'send-', 'auto' => ['DATASETS' => 'tank/new:1G'] + zfsas_auto_defaults(), 'schedule' => $schedule];
 $spec = ['schedule' => 'auto', 'occurrence' => 520, 'revision' => 'old', 'manual' => false,
     'tasks' => ['snapshot' => ['kind' => 'auto', 'parameters' => ['revision' => 'old',
         'autoConfig' => 'old', 'sendConfig' => '', 'prefixHistory' => '', 'scheduleSpec' => $schedule]]]];
@@ -14,6 +15,9 @@ try {
     $receipt = $journal->submit('scheduled', $spec, 520);
     $run = $receipt['runId']; $id = "$run:snapshot";
     $command = zfsas_coordinator_auto_command($journal, $journal->state['tasks'][$id], $config, $root);
+    $scope = $journal->state['tasks'][$id]['parameters'];
+    check($scope['mutationPrefix'] === zfsas_auto_defaults()['PREFIX'] && $scope['mutationDatasets'] === ['tank/new'], 'Replan captured wrong mutation scope');
+    check($scope['pressureTargets'] === ['tank/new'=>1073741824], 'Replan lost the configured capacity target');
     check($command[0] === '/usr/bin/env', 'Untouched automatic work was rejected');
     check($journal->state['runs'][$run]['revision'] === 'new', 'Run revision was not updated');
     check($journal->state['runs'][$run]['replannedFrom'] === 'old', 'Replan lost original revision');

@@ -22,6 +22,9 @@ with open(root+'lock','a') as lock:
  fcntl.flock(lock, fcntl.LOCK_EX)
  rows=json.load(open(root+'rows.json')); args=sys.argv[1:]; target=args[-1]
  if args[0]=='list':
+  if os.path.exists(root+'change-settings'):
+   os.unlink(root+'change-settings')
+   with open('/boot/config/plugins/zfs.snapsync/zfs_snapsync.conf','a') as cfg: cfg.write('KEEP_ALL_FOR_DAYS="21"\n')
   for name,row in rows.items():
    if name==target or name.startswith(target+'@'): print('\t'.join(map(str,row)))
  elif args[0]=='holds':
@@ -64,6 +67,18 @@ function wait_batch($token) {
     do { usleep(100000); $r=endpoint(['action'=>'status','token'=>$token]); check($r['ok'],'Status failed'); if ($r['state']==='complete') return $r; } while(microtime(true)<$until);
     throw new RuntimeException('Batch did not complete: '.json_encode($r).' '.@file_get_contents('/var/log/zfs_snapsync_snapshot_manager.log'));
 }
+// A settings save during slow inventory cannot relabel an old approval.
+$original=file_get_contents($dir.'/zfs_snapsync.conf');
+$revision=zfsas_config_revision($dir);
+touch('/tmp/batch-fixture/change-settings');
+$review=endpoint(['action'=>'cleanup','dataset'=>'tank/data','mode'=>'retention']);
+check($review['ok'],'Cleanup preview failed: '.($review['error'] ?? 'no response'));
+check($revision!==zfsas_config_revision($dir),'Concurrent settings fixture did not run');
+$manifest=zfsas_sm_read_json_file(zfsas_sm_batch_path($review['token']));
+check($manifest['configRevision']===$revision,'Reviewed the old policy with the new revision');
+$stale=endpoint(['action'=>'submit','token'=>$review['token']]);
+check(!$stale['ok'] && str_contains($stale['error'],'Configuration changed'),'Stale cleanup preview accepted');
+file_put_contents($dir.'/zfs_snapsync.conf',$original);
 // Status endpoints no longer start privileged workers. Start the real service,
 // as the installed root watchdog does, before submitting work.
 @mkdir('/var/local/emhttp',0775,true);

@@ -23,7 +23,14 @@ check(!array_filter($calls,fn($a)=>!in_array($a[0],['get','list','send'],true)||
 $target='elsewhere@A';check(!zfsas_recovery_inspect_member($p,$read)['eligible'],'Foreign source was adopted');$target='tank/source@A';
 $sourceGuid='11';check(!zfsas_recovery_inspect_member($p,$read)['eligible'],'Changed source GUID was accepted');$sourceGuid='10';
 $blocked=zfsas_recovery_preflight(['destination'=>'backup/target'],[$p],$read);check($blocked['failureCode']==='interrupted_receive','Run Now preflight ignored interrupted receive');
-$token='-';$no=$p;unset($no['snapshot']);check(!zfsas_recovery_inspect_member($no,$read)['eligible'],'Lost RAM reconstructed snapshot authority');$token='private-token';
+$token='-';
+$emptyReceiver=static function($a)use($read) {
+ if ($a[0]==='list' && in_array('snapshot',$a,true) && end($a)==='backup/target') return '';
+ return $read($a);
+};
+$refused=zfsas_recovery_inspect_member($p,$read,$emptyReceiver);
+check(!$refused['eligible'] && str_contains($refused['message'],'Full receive'),'Existing empty receiver offered an impossible plan');
+$no=$p;unset($no['snapshot']);check(!zfsas_recovery_inspect_member($no,$read)['eligible'],'Lost RAM reconstructed snapshot authority');$token='private-token';
 $remoteEndpoint=ZfsasEndpointIdentity::receiver('SHA256:'.str_repeat('a',43),'789');
 $sourceRead=static function($args)use($read){check($args[0]==='send'||str_starts_with(end($args),'tank/'),'Source reader inspected the receiver');return $read($args);};
 $receiverRead=static function($args)use($read){check($args[0]!=='send'&&str_starts_with(end($args),'backup'),'Receiver reader inspected source state');return $read($args);};
@@ -50,7 +57,15 @@ $execution=zfsas_recovery_execute($j,$id,$config);check(zfsas_recovery_execute($
 $run=$j->state['runs'][$execution['runId']];
 check(!array_filter($run['tasks'],fn($tid)=>in_array($j->state['tasks'][$tid]['kind'],['auto','delete'],true)),'Recovery authorized snapshot creation or cleanup');
 foreach($run['tasks'] as $tid){$o=startTask($j,$tid);$j->result($tid,$o,['outcome'=>'success'],1,time(),true);}
+$foreign=$j->submit('unrelated',['tasks'=>['prepare'=>['kind'=>'prepare','parameters'=>['phase'=>'replication_schedule','job'=>$job]]]],time())['runId'];
+$j->rejectAdmission($foreign.':prepare',$blocked,1,time());
+$other=zfsas_recovery_preflight(['destination'=>'backup/target'],[$p],$read,$remoteEndpoint);
+$j->state['tasks'][$original.':prepare']['result']=$other;
 $j->resolveReplicationRecovery($run['id']);
+check($j->runRequiresReview($original) && $j->runRequiresReview($foreign),'Cross-endpoint or unlinked resolution');
+$j->state['tasks'][$original.':prepare']['result']=$blocked;
+$j->resolveReplicationRecovery($run['id']);
+check($j->runRequiresReview($foreign),'Unrelated prior failure cleared');
 check(!$j->runRequiresReview($original),'Verified interrupted transfer did not resolve its blocker');
 $oldRun = $j->state['runs'][$original] + ['recoveryRequired'=>$j->runRequiresReview($original)];
 $oldTask = $j->state['tasks'][$original.':prepare'];

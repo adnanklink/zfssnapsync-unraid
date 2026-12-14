@@ -4,7 +4,7 @@ require_once __DIR__.'/replication-receiver-context.php';
 
 function zfsas_retirement_dataset(string $dataset): void
 {
-    if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:+-]*(?:\/[A-Za-z0-9_.:+-]+)*$/D',$dataset)) throw new InvalidArgumentException('Choose a valid dataset.');
+    if (!zfsas_is_valid_dataset_name($dataset)) throw new InvalidArgumentException('Choose a valid dataset.');
 }
 function zfsas_retirement_overlap(string $a,string $b): bool
 {
@@ -17,7 +17,7 @@ function zfsas_retirement_inspect(array $pair,string $dataset): array
     $errors=[];$warnings=[];$configuredJobs=zfsas_send_parse_jobs($pair['send']['SEND_JOBS'] ?? '',$errors,$warnings);
     if($errors||$warnings)throw new InvalidArgumentException('Replication configuration needs review before retirement: '.implode(' ',array_merge($errors,$warnings)));
     $jobs=[];$conflicts=[];$targets=[['dataset'=>$dataset,'transport'=>'local','role'=>'source']];
-    foreach(zfsas_send_parse_jobs($pair['send']['SEND_JOBS'] ?? '') as $job){
+    foreach($configuredJobs as $job){
         if($job['source']===$dataset){
             if(($job['children'] ?? '0')==='1'){$conflicts[]='Job '.$job['id'].' includes children. Edit that job separately before retiring only this dataset.';continue;}
             $jobs[]=$job;$targets[]=['dataset'=>$job['destination'],'transport'=>$job['transport'] ?? 'local','role'=>'destination'];
@@ -30,13 +30,13 @@ function zfsas_retirement_inspect(array $pair,string $dataset): array
     }
     foreach($targets as $target)if($target['role']==='destination'&&$target['transport']==='local')foreach(explode(',',$pair['auto']['DATASETS'] ?? '') as $entry){
         $configured=preg_replace('/:[^:]*$/','',trim($entry));
-        if($configured!==''&&($configured===$target['dataset']||str_starts_with($target['dataset'],$configured.'/')))$conflicts[]='Destination '.$target['dataset'].' remains managed by Automatic snapshots. Remove that selection separately.';
+        if($configured!==''&&$configured===$target['dataset'])$conflicts[]='Destination '.$target['dataset'].' remains managed by Automatic snapshots. Remove that selection separately.';
     }
     // A receiver shared with another job must not be treated as retired.
     $ids=array_column($jobs,'id');
     foreach($targets as $target)if($target['role']==='destination'){
         if($target['transport']==='local' && zfsas_retirement_overlap($dataset,$target['dataset']))$conflicts[]='Source and destination overlap; resolve the job configuration first.';
-        foreach(zfsas_send_parse_jobs($pair['send']['SEND_JOBS'] ?? '') as $job){
+        foreach($configuredJobs as $job){
             if(in_array($job['id'],$ids,true))continue;
             if(($job['transport'] ?? 'local')===$target['transport'] && zfsas_retirement_overlap($target['dataset'],$job['destination']))$conflicts[]='Destination '.$target['dataset'].' is also used by job '.$job['id'].'.';
             if($target['transport']==='local' && zfsas_retirement_overlap($target['dataset'],$job['source']))$conflicts[]='Destination '.$target['dataset'].' is a source for job '.$job['id'].'.';
@@ -44,16 +44,36 @@ function zfsas_retirement_inspect(array $pair,string $dataset): array
     }
     $auto=false;
     foreach(explode(',',$pair['auto']['DATASETS'] ?? '') as $entry)if(preg_replace('/:[^:]*$/','',trim($entry))===$dataset)$auto=true;
-    foreach(explode(',',$pair['auto']['DATASETS'] ?? '') as $entry){
-        $configured=preg_replace('/:[^:]*$/','',trim($entry));
-        if($configured!=='' && str_starts_with($dataset,$configured.'/'))$conflicts[]='Auto Snapshot cleanup from ancestor '.$configured.' can still manage this dataset. Resolve that scope separately.';
-    }
     return ['dataset'=>$dataset,'revision'=>$pair['revision'],'auto'=>$auto,'jobs'=>$jobs,'targets'=>$targets,'conflicts'=>array_values(array_unique($conflicts))];
+}
+// Called by the granted review worker after automation has been stopped.
+// A local pool reached via SSH must pass the same checks as a direct target.
+function zfsas_retirement_check_target(array $target,string $source,array $pair): void
+{
+    if ($target['endpoint']!=='local') return;
+    $dataset=$target['dataset'];
+    if ($target['role']==='destination' && zfsas_retirement_overlap($dataset,$source)) {
+        throw new InvalidArgumentException('Source and local receiver overlap. Inspect retirement again.');
+    }
+    if (in_array($dataset,zfsas_auto_dataset_names($pair['auto']),true)) {
+        throw new InvalidArgumentException('Local dataset is still managed by Automatic snapshots.');
+    }
+    $jobs=zfsas_send_parse_jobs($pair['send']['SEND_JOBS'] ?? '',$errors,$warnings);
+    if ($errors || $warnings) throw new InvalidArgumentException('Repair replication settings before cleanup.');
+    foreach ($jobs as $job) {
+        if ($target['role']==='destination' && zfsas_retirement_overlap($dataset,$job['source'])) {
+            throw new InvalidArgumentException('Local receiver is a source for job '.$job['id'].'.');
+        }
+        if (zfsas_retirement_overlap($dataset,$job['destination']) &&
+            zfsas_receiver_context($job,$pair['send'])['endpoint']==='local') {
+            throw new InvalidArgumentException('Local dataset is still a receiver for job '.$job['id'].'.');
+        }
+    }
 }
 function zfsas_retirement_replace(string $raw,string $key,string $value): string
 {
     $line=$key.'='.zfsas_send_quote_config_string($value);
-    $pattern='/^'.preg_quote($key,'/').'\s*=.*$/m';
+    $pattern='/^[ \t]*'.preg_quote($key,'/').'\s*=.*$/m';
     return preg_match($pattern,$raw)?preg_replace_callback($pattern,static fn()=>$line,$raw):rtrim($raw,"\n")."\n".$line."\n";
 }
 /** Hold the shared configuration lock across both writes; never change cadence. */
@@ -62,20 +82,26 @@ function zfsas_retirement_stop(string $dir,string $dataset,string $revision,stri
     $lock=zfsas_config_lock($dir);
     if(!$lock || !flock($lock,LOCK_EX))throw new RuntimeException('Cannot lock configuration.');
     try{
-        $pair=['auto'=>zfsas_send_parse_config_file($dir.'/zfs_snapsync.conf',zfsas_auto_defaults()),'send'=>zfsas_send_parse_config_file($dir.'/zfs_send.conf',zfsas_send_defaults()),'revision'=>zfsas_config_revision($dir)];
+        zfsas_config_finish_pair($dir);
+        $pair=zfsas_config_snapshot($dir);
         if(!hash_equals($pair['revision'],$revision))throw new InvalidArgumentException('Settings changed. Inspect retirement again.');
         $plan=zfsas_retirement_inspect($pair,$dataset);
         if($plan['conflicts'])throw new InvalidArgumentException(implode(' ',$plan['conflicts']));
-        $oldAuto=(string)file_get_contents($dir.'/zfs_snapsync.conf');$oldSend=(string)file_get_contents($dir.'/zfs_send.conf');
+        $oldAuto=$pair['rawAuto'];$oldSend=$pair['rawSend'];
         $entries=array_filter(explode(',',$pair['auto']['DATASETS']),static fn($entry)=>preg_replace('/:[^:]*$/','',trim($entry))!==$dataset);
         $jobs=array_values(array_filter(zfsas_send_parse_jobs($pair['send']['SEND_JOBS']),static fn($job)=>!in_array($job['id'],array_column($plan['jobs'],'id'),true)));
         $auto=zfsas_retirement_replace($oldAuto,'DATASETS',implode(',',$entries));
         $send=zfsas_retirement_replace($oldSend,'SEND_JOBS',zfsas_send_render_jobs_string($jobs));
-        if(!zfsas_send_write_config_atomically($dir.'/zfs_snapsync.conf',$auto))throw new RuntimeException('Could not save Auto Snapshot changes.');
-        if(!zfsas_send_write_config_atomically($dir.'/zfs_send.conf',$send)){
-            $restored=zfsas_send_write_config_atomically($dir.'/zfs_snapsync.conf',$oldAuto);
-            throw new RuntimeException($restored?'Could not remove replication jobs; settings were restored.':'Could not remove replication jobs. Auto settings may already have changed; reload before continuing.');
+        $maps=['SEND_SOURCE_RETENTION'=>zfsas_source_policies($pair['send']),
+            'SEND_CLEANUP_POLICIES'=>zfsas_send_cleanup_policies($pair['send']),
+            'SEND_SCHEDULE_SPECS'=>zfsas_send_schedule_map($pair['send'])];
+        foreach ($maps as $key=>$map) {
+            $remaining=array_diff_key($map,array_flip(array_column($plan['jobs'],'id')));
+            if ($remaining===$map) continue;
+            $document=$key==='SEND_SCHEDULE_SPECS'?(object)$remaining:['version'=>1,'jobs'=>(object)$remaining];
+            $send=zfsas_retirement_replace($send,$key,json_encode($document,JSON_THROW_ON_ERROR));
         }
+        zfsas_config_publish_pair($dir,$auto,$send);
         $lines=[];$code=0;exec('ZFSAS_CONFIG_LOCK_HELD=1 '.escapeshellarg($sync).' 2>&1',$lines,$code);
         return $plan+['saved'=>true,'schedulerApplied'=>$code===0,'savedRevision'=>zfsas_config_revision($dir),'message'=>$code===0?'Automation stopped. Review snapshot cleanup next.':'Settings saved, but scheduler application failed. Cleanup is blocked until scheduler application succeeds.'];
     }finally{flock($lock,LOCK_UN);fclose($lock);}

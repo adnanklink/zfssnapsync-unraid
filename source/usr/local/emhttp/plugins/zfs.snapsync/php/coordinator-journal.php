@@ -132,7 +132,7 @@ trait ZfsasCoordinatorJournal
             $entities[$collection] = [];
             foreach ($this->state[$collection] as $id => $value) {
                 // Store encoded values, not PHP references into mutable state.
-                $entities[$collection][$id] = json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+                $entities[$collection][$id] = self::entityDigest($value);
             }
         }
         return $entities;
@@ -140,7 +140,7 @@ trait ZfsasCoordinatorJournal
 
     private static function envelope(array $value): string
     {
-        $payload = json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        $payload = json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION);
         return json_encode(['sha256' => hash('sha256', $payload), 'payload' => $payload], JSON_THROW_ON_ERROR) . "\n";
     }
 
@@ -153,17 +153,32 @@ trait ZfsasCoordinatorJournal
         if (!fflush($stream) || !fsync($stream)) { throw new RuntimeException('Cannot synchronize RAM journal.'); }
     }
 
-    public function commit(): void
+    private static function entityDigest($value): string
+    {
+        return hash('sha256',json_encode($value,JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION),true);
+    }
+
+    /** Use explicit write sets only for closed transitions. Graph changes, legacy
+     * adapters and external state edits still take the complete comparison path. */
+    private function publish(?array $touched): void
     {
         if ($this->journalFailed) { throw new RuntimeException('Journal publication failed; restart is required.'); }
         try {
-            $entities = $this->encodeEntities(); $put = []; $remove = [];
+            $put=[]; $remove=[]; $digests=[];
             foreach (self::COLLECTIONS as $collection) {
-                foreach ($entities[$collection] as $id => $encoded) {
-                    if (($this->publishedEntities[$collection][$id] ?? null) !== $encoded) { $put[$collection][$id] = $this->state[$collection][$id]; }
+                $ids=$touched===null ? array_keys($this->state[$collection]) : ($touched[$collection] ?? []);
+                foreach ($ids as $id) {
+                    $value=$this->state[$collection][$id];
+                    $digest=self::entityDigest($value);
+                    if (($this->publishedEntities[$collection][$id] ?? null)!==$digest) {
+                        $put[$collection][$id]=$value;
+                        $digests[$collection][$id]=$digest;
+                    }
                 }
-                $deleted = array_keys(array_diff_key($this->publishedEntities[$collection] ?? [], $entities[$collection]));
-                if ($deleted) { $remove[$collection] = $deleted; }
+                if ($touched===null) {
+                    $deleted=array_keys(array_diff_key($this->publishedEntities[$collection],$this->state[$collection]));
+                    if ($deleted) $remove[$collection]=$deleted;
+                }
             }
             $sequence = $this->state['sequence'] + 1;
             foreach($put['tasks'] ?? [] as $task) {
@@ -180,13 +195,21 @@ trait ZfsasCoordinatorJournal
             $stream = fopen($this->root . '/journal.ndjson', 'ab');
             if (!$stream) { throw new RuntimeException('Cannot append RAM journal.'); }
             try { self::writeJournalBytes($stream, $bytes); } finally { fclose($stream); }
-            $this->state['sequence'] = $sequence; $this->publishedEntities = $entities;
+            $this->state['sequence']=$sequence;
+            foreach ($digests as $collection=>$values) {
+                foreach ($values as $id=>$digest) $this->publishedEntities[$collection][$id]=$digest;
+            }
+            foreach ($remove as $collection=>$ids) {
+                foreach ($ids as $id) unset($this->publishedEntities[$collection][$id]);
+            }
             $this->updateIndexes($put, $remove);
             $this->journalRecords++; $this->journalBytes += strlen($bytes);
             if (!is_file($this->root . '/checkpoint.json') || $this->loadedVersion !== $this->state['version']
                 || $this->journalRecords >= 1024 || $this->journalBytes >= 8 * 1048576) { $this->checkpoint(); }
         } catch (Throwable $error) { $this->journalFailed = true; throw $error; }
     }
+
+    public function commit(): void { $this->publish(null); }
 
     public function checkpoint(): void
     {

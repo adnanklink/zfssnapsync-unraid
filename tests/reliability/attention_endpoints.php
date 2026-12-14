@@ -26,7 +26,8 @@ $now = time();
 $failures = [];
 for ($i=0; $i<125; $i++) {
     $id = $j->submit('history-'.$i,['tasks'=>['prepare'=>['kind'=>'prepare','dataset'=>'tank/old']]],$now)['runId'];
-    $j->rejectAdmission($id.':prepare',['outcome'=>'validation_failure','message'=>'Fixture failure'],1,$now);
+    $j->rejectAdmission($id.':prepare',['outcome'=>'validation_failure','message'=>'Fixture failure',
+        'diagnostic'=>str_repeat('x',5000).' ZFS fixture error password=private-sentinel'],1,$now);
     $failures[] = 'coordinator:'.$id;
 }
 unset($j);
@@ -36,6 +37,12 @@ try {
     $recent=array_column(zfsas_workspace_summary()['operations'],null,'id');
     $queue=array_column(zfsas_workspace_summary(true)['operations'],null,'id');
     check(!array_diff($failures,array_keys($queue)), 'Older failures lost between review pages');
+    foreach ([$queue[$failures[0]], $recent[array_key_first(array_intersect_key($recent,$queue,array_flip($failures)))]] as $row) {
+        $problem=$row['problem'];
+        check($problem['diagnosticAvailable'] && strlen($problem['diagnostic'])<=4096
+            && str_contains($problem['diagnostic'],'ZFS fixture error password=[redacted]')
+            && !str_contains(json_encode($row),'private-sentinel'), 'Missing, oversized or unredacted Activity diagnostic');
+    }
     $outside=array_values(array_diff($failures,array_keys($recent)));
     check(count($outside)>=5, 'Recent Activity exceeded its window');
     $old=$queue[$outside[0]];

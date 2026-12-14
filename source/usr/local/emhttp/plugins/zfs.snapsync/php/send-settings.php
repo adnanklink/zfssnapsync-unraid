@@ -4,20 +4,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' && !defined('ZFSAS_WORKSPAC
     require __DIR__ . '/workspace.php';
     return;
 } else {
-function zfsas_send_queue_path_display($path)
-{
-    $path = rtrim((string) $path, '/');
-    if ($path === '') {
-        return '';
-    }
-
-    $segments = explode('/', $path);
-    return (string) end($segments);
-}
-
 $pluginName = 'zfs.snapsync';
 $configDir = "/boot/config/plugins/{$pluginName}";
-$configFile = "{$configDir}/zfs_send.conf";
 $syncScript = "/usr/local/emhttp/plugins/{$pluginName}/scripts/sync-cron.sh";
 $saveApiUrl = "/plugins/{$pluginName}/php/save-send-settings.php";
 $runApiUrl = "/plugins/{$pluginName}/php/run-send-now.php";
@@ -33,13 +21,18 @@ require_once __DIR__ . '/send-queue-helpers.php';
 
 $csrfToken = zfsas_get_csrf_token();
 
-$defaults = zfsas_send_defaults();
 
 $isPostRequest = (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST');
 $isAjaxSaveRequest = ((defined('ZFSAS_FORCE_SEND_AJAX_SAVE') && ZFSAS_FORCE_SEND_AJAX_SAVE) || ($isPostRequest && zfsas_send_is_ajax_request()));
 $defaultReturnUrl = '/Settings/ZFSSnapSync?section=replication';
 
-$pageConfig = zfsas_config_read_pair($configDir);
+try { $pageConfig = zfsas_config_read_pair($configDir); }
+catch (RuntimeException|JsonException $failure) {
+    $message='Unable to verify saved settings. Check configuration storage and permissions before retrying.';
+    if ($isAjaxSaveRequest) zfsas_emit_marked_json(['ok'=>false,'saved'=>false,'errors'=>[$message],'notices'=>[]],503);
+    echo '<p role="alert">'.$message.'</p>';
+    return;
+}
 $config = $pageConfig['send'];
 $errors = [];
 $notices = [];
@@ -74,8 +67,7 @@ if ($isPostRequest) {
 
         $errors[] = $csrfError;
     } else {
-        $autoSnapshotPrefix = zfsas_read_auto_snapshot_prefix($configDir);
-        $saveResult = zfsas_send_handle_save_request($_POST, $configDir, $configFile, $syncScript, $config, $defaultReturnUrl, $autoSnapshotPrefix);
+        $saveResult = zfsas_send_handle_save_request($_POST, $configDir, $syncScript, $defaultReturnUrl);
         $config = $saveResult['config'];
         $formJobs = $saveResult['formJobs'];
         $errors = $saveResult['errors'];
@@ -102,8 +94,23 @@ if ($isPostRequest) {
         }
     }
 }
-?>
-
-<?php require __DIR__ . '/views/replication.php'; ?>
-
-<?php } ?>
+$scheduleProblems=[];
+$displaySpecs=zfsas_send_display_schedules($config,$formJobs,$scheduleProblems);
+foreach ($scheduleProblems as $id=>$message) {
+    $notices[]='Repair the schedule for '.$id.'. '.$message;
+    $displaySpecs[$id]=['error'=>$message];
+}
+try { $sourcePolicies=zfsas_source_policies($config); }
+catch (InvalidArgumentException $error) {
+    $notices[]='Repair saved source retention before editing jobs. '.$error->getMessage();
+    $sourcePolicies=[];
+}
+try {
+    $cleanupPolicies=zfsas_send_cleanup_policies($config);
+    foreach ($formJobs as $job) zfsas_send_cleanup_mode($config,$job,$cleanupPolicies);
+} catch (InvalidArgumentException $error) {
+    $notices[]='Repair saved cleanup policies before editing jobs. '.$error->getMessage();
+    $cleanupPolicies=[];
+}
+require __DIR__ . '/views/replication.php';
+}

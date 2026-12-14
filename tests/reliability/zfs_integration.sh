@@ -2,6 +2,7 @@
 # ONLY run in a disposable container with /dev/zfs and mount capability.
 # Two uniquely named, file-backed pools are created; no existing pool is touched.
 set -euo pipefail
+source "$(dirname "$0")/assertions.sh"
 [[ -f /.dockerenv && "${ZFSAS_DISPOSABLE_POOL_TEST:-}" == 1 ]] || { echo 'Requires the explicitly enabled disposable container test.' >&2; exit 77; }
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/source/usr/local/emhttp/plugins/zfs.snapsync/scripts/ops-queue-lib.sh"
@@ -61,7 +62,8 @@ zfs create -o mountpoint="$fixture/source" "$source_dataset"
   zfs create -o mountpoint=none "$source_pool/intent/later"
   prepare_scheduled_job_snapshot
   [[ "${job[MEMBER_COUNT]}" == 2 ]]
-  ! zfs list -H "$source_pool/intent/later@${job[SOURCE_SNAPSHOT_NAME]}" >/dev/null 2>&1
+  later_snapshots="$(zfs list -H -d 1 -t snapshot -o name "$source_pool/intent/later")"
+  [[ -z "$later_snapshots" ]]
 )
 echo 'PASS: real ZFS creation intent, exact recursive targets, GUID manifest and fixed membership'
 zfs create "$source_pool/native-schedule"
@@ -198,7 +200,7 @@ declare -A waiting=([JOB_ID]=cleanup-wait [JOB_TYPE]=send [JOB_MODE]=manual_snap
 job_write "$OPS_JOBS_DIR/cleanup-wait.job" waiting
 snapshot_delete_conflicts_with_send_jobs "$cleanup_source@protected-base"
 snapshot_delete_conflicts_with_send_jobs "$cleanup_destination@protected-base"
-! snapshot_delete_conflicts_with_send_jobs "$cleanup_destination@obsolete"
+expect_rejection snapshot_delete_conflicts_with_send_jobs "$cleanup_destination@obsolete"
 # Exercise the production exclusion predicate immediately before exact cleanup.
 if ! snapshot_delete_conflicts_with_send_jobs "$cleanup_destination@obsolete"; then zfs destroy "$cleanup_destination@obsolete"; fi
 zpool sync "$target_pool"

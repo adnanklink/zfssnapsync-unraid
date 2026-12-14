@@ -2,6 +2,8 @@
 """Run production-path fixtures only in fresh, disposable Docker containers."""
 import argparse
 import datetime
+import hashlib
+import re
 import json
 import os
 import runpy
@@ -16,10 +18,10 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = os.environ.get('SNAPSYNC_TEST_IMAGE', 'snapsync-test-runtime:production-readiness')
 ISOLATED = [
-    'retirement_daemon.php', 'retirement_ssh_daemon.php', 'attention_endpoints.php', 'batch_endpoints.php', 'coordinator_auto.php', 'auto_mutation_daemon.php', 'auto_partial_replan_daemon.php',
+    'retirement_daemon.php', 'retirement_ssh_daemon.php', 'attention_endpoints.php', 'batch_endpoints.php', 'coordinator_auto.php', 'coordinator_config_faults.php', 'coordinator_status_scale.php', 'auto_mutation_daemon.php', 'auto_partial_replan_daemon.php',
     'auto_partial_identity_daemon.php',
     'auto_watchdog_recovery.php',
-    'coordinator_batch_cancel_endpoint.php', 'coordinator_batch_recovery.php',
+    'coordinator_batch_cancel_endpoint.php', 'coordinator_batch_recovery.php', 'snapshot_actions.php',
     'coordinator_compatibility.php', 'coordinator_delete_adapter.php',
     'coordinator_replan_daemon.php', 'coordinator_schedule_cancel.php',
     'deletion_approval.php', 'replication_inspection_worker.php',
@@ -31,8 +33,21 @@ ISOLATED = [
     'ssh_source_retention_daemon.php',
     'ssh_cleanup_daemon.php',
     'replication_now_endpoint.php', 'source_retention_endpoints.php',
-    'workspace_endpoints.php', 'installation_compatibility.sh', 'auto_log.sh',
+    'workspace_endpoints.php', 'installation_compatibility.sh', 'diagnostics.sh', 'storage_permissions.sh', 'auto_log.sh',
+    'legacy_send_worker.sh', 'boot_lifecycle.sh',
 ]
+
+
+PHP_DIAGNOSTIC = re.compile(
+    rb'(?:^|\s|<b>)(?:PHP\s+)?(?:Warning|Notice|Deprecated|Fatal error|Parse error|Recoverable fatal error|Strict Standards)(?:</b>)?:',
+    re.I | re.M)
+SKIPPED = re.compile(rb'^(?:SKIP(?:PED)?(?:\s|:)|ok \d+ .* # SKIP)', re.I | re.M)
+SUCCESS = re.compile(rb'^(?:PASS\b|OK\s*$)', re.M)
+
+
+def log_problems(content):
+    return {'phpDiagnostics': len(PHP_DIAGNOSTIC.findall(content)), 'skips': len(SKIPPED.findall(content)),
+            'missingSuccess': int(not SUCCESS.search(content))}
 
 
 def suites(group):
@@ -97,8 +112,9 @@ def main():
     for index, (profile, command) in enumerate(jobs):
         name = 'snapsync-test-' + uuid.uuid4().hex[:12]
         flags = ['--rm', '--name', name, '--network', 'none', '--shm-size', '256m', '-v', str(input_root) + ':/work:ro', '-w', '/work']
-        if profile == 'readonly':
-            flags += ['-v', str(input_root / 'tests/runtime/boot') + ':/boot:ro']
+        boot_volume = name + '-boot' if profile == 'readonly' else None
+        if boot_volume:
+            flags += ['-v', boot_volume + ':/boot:ro']
         if profile in ('mount', 'zfs'):
             flags += ['--cap-add', 'SYS_ADMIN', '--security-opt', 'apparmor=unconfined']
         fixture_root = None
@@ -112,24 +128,42 @@ def main():
         started = time.monotonic()
         print('RUN ' + ' '.join(command), flush=True)
         try:
+            if boot_volume:
+                # A developer-owned bind mount does not model trusted flash.
+                # Populate an isolated volume, then remount it read-only in
+                # the test container without granting it mount privileges.
+                subprocess.run(['docker', 'run', '--rm', '--network', 'none',
+                    '-v', str(input_root / 'tests/runtime/boot') + ':/fixture:ro',
+                    '-v', boot_volume + ':/boot', image_id, 'bash', '-ec',
+                    'umask 077; cp -R /fixture/. /boot/; chmod -R go-w /boot'], check=True)
             with log.open('w') as stream:
-                result = subprocess.run(['docker', 'run', *flags, IMAGE, 'bash', '-c',
-                    'set -e; cp -a /work/source/. /; exec "$@"', 'test', *command],
+                result = subprocess.run(['docker', 'run', *flags, image_id, 'bash', '-c',
+                    'set -e; cp -a /work/source/. /; ' +
+                    ('findmnt -rn -M /boot -O ro >/dev/null; test -O /boot; ' if boot_volume else '') +
+                    'exec "$@"', 'test', *command],
                     stdout=stream, stderr=subprocess.STDOUT, timeout=1200)
             code = result.returncode
         except subprocess.TimeoutExpired:
             code = 124
         finally:
             subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if boot_volume:
+                subprocess.run(['docker', 'volume', 'rm', boot_volume], check=True, stdout=subprocess.DEVNULL)
+        content = log.read_bytes()
+        problems = log_problems(content)
+        if any(problems.values()):
+            print('Incomplete or unexpected test output in %s %s' % (log.name, problems), flush=True)
+            code = code or 1
         report['results'].append({'command': command, 'profile': profile, 'exitCode': code,
-                                  'seconds': round(time.monotonic() - started, 2), 'log': log.name,
+                                  **problems, 'logSha256': hashlib.sha256(content).hexdigest(),
+                                  'seconds': round(time.monotonic() - started, 6), 'log': log.name,
                                   'poolFixtureRoot': str(fixture_root) if fixture_root else None})
         if fixture_root and code == 0 and not any(fixture_root.iterdir()):
             fixture_root.rmdir()
         (output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
         print(('PASS' if code == 0 else 'FAIL (%s)' % code) + ' ' + str(log), flush=True)
         if code:
-            print(log.read_text()[-5000:], flush=True)
+            print(log.read_text(errors='replace')[-5000:], flush=True)
     frozen.cleanup()
     return int(any(row['exitCode'] != 0 for row in report['results']))
 

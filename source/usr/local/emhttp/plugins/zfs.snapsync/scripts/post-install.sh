@@ -21,9 +21,7 @@ trap activation_failed ERR
 PLUGIN_DIR=/usr/local/emhttp/plugins/zfs.snapsync
 # The manifest establishes the barrier before upgradepkg replaces any files.
 # Direct package installation must also prove the service idle before activation.
-if [[ ! -f /boot/config/plugins/zfs.snapsync/maintenance ]]; then
-  php "${PLUGIN_DIR}/php/coordinator-lifecycle.php" prepare
-fi
+php "$PLUGIN_DIR/php/coordinator-lifecycle.php" prepare
 # Retire removed legacy recovery entry points only after the idle preflight.
 rm -f /usr/local/emhttp/plugins/zfs.snapsync/php/recovery-tools.php
 rm -f /usr/local/emhttp/plugins/zfs.snapsync/php/recovery-status.php
@@ -35,8 +33,7 @@ INSTALL_STAGE='applying permissions and configuration'
 INSTALL_STAGE='migrating legacy runtime records'
 "${PLUGIN_DIR}/scripts/migrate-runtime-state.sh"
 INSTALL_STAGE='applying schedules'
-"${PLUGIN_DIR}/scripts/sync-cron.sh"
-if command -v update_cron >/dev/null 2>&1; then update_cron; fi
+"${PLUGIN_DIR}/scripts/sync-cron.sh" install
 INSTALL_STAGE='starting and verifying the coordinator'
 php "${PLUGIN_DIR}/php/coordinator-lifecycle.php" activate
 # Unraid's installer reports through the WebGUI/nchan services. Restarting

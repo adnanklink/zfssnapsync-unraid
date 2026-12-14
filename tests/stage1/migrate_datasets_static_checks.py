@@ -130,7 +130,7 @@ require(
     re.S,
 )
 require(
-    r'\{action:\s*\'start\'\s*,\s*dataset:\s*dataset\}',
+    r'\{action:\s*\'start\'\s*,\s*dataset:\s*dataset,\s*review:\s*lastPreview.review\}',
     "Start button must remain the only action that posts the start request.",
 )
 
@@ -151,44 +151,21 @@ require_worker(
     "Worker main loop must run the pre-stop space gate before stopping any containers for the batch.",
 )
 
-# Crash/reboot recovery must be durable before the destructive rename/create/copy
-# boundary. A reboot can wipe /var/run, so the migrator needs a boot-persisted
-# recovery record under /boot/config and an event hook that starts delayed
-# recovery after disks mount. The recovery must wait for containers to settle,
-# then stop only the batch related to the interrupted folder, exact-sync with
-# rsync --delete, and restore container policies/starts.
-require_worker(
-    r'RECOVERY_STATE_FILE="\$\{ZFSAS_MIGRATOR_RECOVERY_STATE_FILE:-\$\{RECOVERY_ROOT\}/recovery\.env\}"',
-    "Worker must define a boot-persisted recovery state file under the migrator plugin root, while allowing test harness isolation.",
-)
-require_worker(
-    r'write_recovery_state\s*\(\)\s*{.*?RECOVERY_PHASE=.*?RECOVERY_FOLDER_INDEX=.*?RECOVERY_SOURCE_PATH=.*?RECOVERY_TEMP_PATH=.*?RECOVERY_TARGET_DATASET=.*?RECOVERY_BATCH_CONTAINERS=',
-    "Worker must persist the active folder/temp path/target dataset/container batch for crash recovery.",
-)
-require_worker(
-    r'clear_recovery_state\s*\(\)\s*{.*?rm\s+-f\s+--\s+"\$RECOVERY_STATE_FILE"',
-    "Worker must clear the durable recovery record only after a folder is fully verified and cleaned up.",
-)
-require_worker(
-    r'mv\s+--\s+"\$entry_path"\s+"\$temp_path".*?RECOVERY_PHASE="renamed_source".*?write_recovery_state',
-    "Worker must persist recovery state immediately after the source folder is renamed.",
-)
-require_worker(
-    r'zfs\s+create\s+"\$child_ds".*?RECOVERY_PHASE="dataset_created".*?write_recovery_state',
-    "Worker must update recovery state immediately after the child dataset is created.",
-)
-require_worker(
-    r'rsync_recover_exact\s*\(\)\s*{.*?rsync\s+-aHAXx\s+--delete\s+--numeric-ids',
-    "Recovery must use an exact rsync --delete pass from the preserved source temp folder to the child dataset.",
-)
-require_worker(
-    r'run_delayed_recovery\s*\(\)\s*{.*?sleep\s+"\$RECOVERY_BOOT_DELAY_SECONDS".*?stop_container_batch\s+"\$RECOVERY_BATCH_CONTAINERS".*?rsync_recover_exact.*?start_selected_containers\s+"\$RECOVERY_BATCH_CONTAINERS"',
-    "Boot recovery must wait for containers to settle, stop only the affected batch, exact-sync, and restore services.",
-)
-require_worker(
-    r'--recover-pending\).*?RUN_RECOVERY=1',
-    "Worker must expose a --recover-pending mode for the boot hook.",
-)
+# The reboot checkpoint is data, and exact comparison may never delete late writes.
+require_worker(r'RECOVERY_ROOT.*/recovery\.env', 'The boot path must preserve legacy recovery records.')
+require_worker(r'write_recovery_state\(\).*?RECOVERY_INODE.*?RECOVERY_TARGET_GUID.*?migration-checkpoint\.php.*?sync -f',
+               'Publish a durable, identity-bound checkpoint.')
+require_worker(r'RECOVERY_PHASE=rename_intent.*?write_recovery_state.*?mv -nT.*?RECOVERY_PHASE="renamed_source".*?write_recovery_state',
+               'Persist both sides of the source rename.')
+require_worker(r'zfs create "\$child_ds".*?RECOVERY_TARGET_GUID=.*?RECOVERY_PHASE="dataset_created".*?write_recovery_state',
+               'Capture identity following successful creation.')
+require_worker(r'run_delayed_recovery\(\).*?sleep "\$RECOVERY_BOOT_DELAY_SECONDS".*?assert_parent.*?stop_container_batch.*?assert_target.*?--ignore-existing.*?verify_and_finalize.*?restore_batch',
+               'Revalidate after waiting and preserve conflicting destination files.')
+require_worker(r'rsync -aHAXcnx --delete.*?generate_manifest.*?cmp -s.*?RECOVERY_PHASE=verified.*?write_recovery_state.*?assert_target.*?assert_source.*?rm -rf --one-file-system',
+               'Only a durable, independently verified copy permits finalization.')
+require_worker(r'--recover-pending\).*?RUN_RECOVERY=1','Boot recovery command required.')
+if re.search(r'zfs destroy|source "\$RECOVERY_STATE_FILE"|rsync -aHAXx --delete',worker_text):
+    raise AssertionError('Destructive rollback, shell replay or overwriting recovery is unsafe')
 
 EVENT = ROOT / "source/usr/local/emhttp/plugins/zfs.snapsync/event/disks_mounted"
 event_text = EVENT.read_text(encoding="utf-8")

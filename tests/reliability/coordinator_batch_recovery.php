@@ -32,11 +32,23 @@ try {
     until(fn()=>is_file($fixture.'/started'));
     // The ZFS side effect has happened; the coordinator and worker have no result.
     proc_terminate($process,9);proc_close($process);$process=null;
+    $path=zfsas_sm_batch_path($batch['token']);
+    $lock=zfsas_sm_batch_lock($batch['token']);
+    $previous=file_get_contents($path);
     $process=launch($plugin,$fixture);
     until(function()use($run){foreach(rpc(['action'=>'status'])['runs'] as $row){if($row['id']===$run)return $row['state']==='failed';}return false;});
+    check(file_get_contents($path)===$previous,'Coordinator ignored the endpoint publication lock');
+    flock($lock,LOCK_UN);fclose($lock);
+    until(fn()=>(zfsas_sm_read_json_file($path)['state'] ?? '')==='complete');
     $visible=zfsas_sm_read_json_file(zfsas_sm_batch_path($batch['token']));
     check($visible['items'][0]['state']==='failed' && $visible['items'][0]['recoveryRequired'],'Interrupted item was not projected for review');
     check($visible['items'][1]['state']==='completed','Untouched item failed to progress');
+    // Restore the pre-commit projection to simulate a crash between the
+    // terminal journal commit and the manifest rename.
+    proc_terminate($process,9);proc_close($process);$process=null;
+    file_put_contents($path,$previous);
+    $process=launch($plugin,$fixture);
+    check(zfsas_sm_read_json_file($path)===$visible,'Restart lost a committed non-deletion manifest');
     check(file($fixture.'/actions',FILE_IGNORE_NEW_LINES)===['tank/data@one','tank/data@two'],'Recovery repeated a mutation');
     $state=ZfsasCoordinatorState::readCommitted('/tmp/zfs-snapsync-coordinator');
     foreach($state['attempts'] as $attempt){check($attempt['state']==='stopped','Run settled before process shutdown');}

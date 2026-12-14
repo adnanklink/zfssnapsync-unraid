@@ -17,11 +17,12 @@
     form.addEventListener('change', function(event){ if(event.isTrusted) touched = true; });
     document.addEventListener('DOMContentLoaded', function(){ if(!touched) { baseline = values(); update(); } }, {once:true});
     function update() {
-      form.dataset.dirty = String(values() !== baseline);
-      status.hidden = values() === baseline;
-      const save=form.querySelector('#zfsas_save_btn');if(save)save.classList.toggle('btn-primary',values()!==baseline);
-      if (discard) discard.hidden = values() === baseline;
-      status.textContent = values() === baseline ? 'All changes saved.' : 'Unsaved changes — choose Save to apply.';
+      const dirty = values() !== baseline;
+      form.dataset.dirty = String(dirty);
+      status.hidden = !dirty;
+      const save=form.querySelector('#zfsas_save_btn');if(save)save.classList.toggle('btn-primary',dirty);
+      if (discard) discard.hidden = !dirty;
+      status.textContent = !dirty ? 'All changes saved.' : 'Unsaved changes — choose Save to apply.';
       var value = prefix.value.trim(), other = options.otherPrefix;
       var conflict = !value || !other || value.indexOf(other) === 0 || other.indexOf(value) === 0;
       prefix.setCustomValidity(conflict ? 'Prefixes must differ and neither may begin with the other.' : '');

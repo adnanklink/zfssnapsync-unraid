@@ -61,6 +61,6 @@ SCHEDULE_WEEKLY_MINUTE=0
 # Custom mode only: 5-field cron expression
 CUSTOM_CRON_SCHEDULE=""
 
-# Backward compatibility only. sync-cron.sh derives this from SCHEDULE_MODE.
+# Backward compatibility only. The coordinator owns schedule evaluation.
 # You can leave this empty unless you're migrating from an older config style.
 CRON_SCHEDULE=""

@@ -29,6 +29,9 @@ with open(path) as f:s=json.load(f)
 op=a[0];target=a[-1];fields=a[a.index('-o')+1] if '-o' in a else ''
 if op in ['version','--version']:print('fixture');sys.exit(0)
 if op=='list':
+ if fields=='name' and target=='tank/missing':sys.exit(1)
+ if fields=='name' and target=='filesystem,volume':print('tank/data');sys.exit(0)
+ if os.path.exists('/tmp/list-error') and fields=='name':sys.exit(1)
  if '-t' in a and a[a.index('-t')+1]=='snapshot':
   for name,row in s['snapshots'].items():
    if name.startswith(target+'@') or name.startswith(target+'/'):
@@ -82,6 +85,7 @@ try {
             echo "PASS: actual partial Auto continuation rejects changed completed checkpoint identity before further mutation\n";
             return;
         }
+        check($run['coverage']['already']===1 && $run['coverage']['created']===1,'Replan lost verified coverage');
         check(count($state['mutations'])===3 && count($created)===2,'Partial continuation repeated completed mutations: '.json_encode($state));
         check(str_starts_with($created[0][1],'tank/data@') && str_starts_with($created[1][1],'tank/new@'),'Continuation failed to preserve completed dataset work');
         check(count(array_filter(rpc(['action'=>'status'])['runs'],static fn($r)=>$r['schedule']==='auto'))===1,'Continuation replaced the operation or accepted occurrence');
@@ -96,6 +100,51 @@ try {
     check(str_contains($state['mutations'][0][2],':mutation') && str_contains($state['mutations'][1][2],':mutation'),'Policy driver executed a mutation directly');
     check(count($run['tasks'])===3,'Automatic mutations lack separate task records');
     check(isset($state['snapshots']['tank/data@auto-new']),'Newest prior snapshot was deleted');
+    check($run['taskStatus'][0]['result']['coverage']['created']===1,'Verified creation not recorded');
+    $scenario=static function($id) {
+        $receipt=rpc(['action'=>'auto','commandId'=>$id]);
+        return until(function()use($receipt){foreach(rpc(['action'=>'status'])['runs'] as $r)if($r['id']===$receipt['runId']&&in_array($r['state'],['complete','failed'],true))return $r;return false;});
+    };
+    $history=$initial;
+    $history['snapshots']['tank/data@auto-old']['creation']=(string)(time()-500);
+    foreach($history['snapshots'] as &$point)$point['written']='0';
+    unset($point);
+    $history['snapshots']['tank/data@manual']=array_replace($history['snapshots']['tank/data@auto-old'],['guid'=>'150','createtxg'=>'15','written'=>'100']);
+    $history['snapshots']['tank/data/child@auto-only']=array_replace($history['snapshots']['tank/data@auto-old'],['guid'=>'222']);
+    file_put_contents('/tmp/auto-zfs.json',json_encode($history));
+    $safe=$scenario('auto-review-child');
+    $live=json_decode(file_get_contents('/tmp/auto-zfs.json'),true);
+    check($safe['state']==='complete' && array_column($live['mutations'],0)===['snapshot'] && !array_diff_key($history['snapshots'],$live['snapshots']),'Unselected child or intervening history deleted');
+    file_put_contents('/tmp/list-error','1');
+    $missing=$scenario('auto-inventory-failure');
+    check($missing['state']==='failed' && $missing['taskStatus'][0]['result']['coverage']['failed']===1,'Inventory failure was reported as protection');
+    unlink('/tmp/list-error');
+    $cfg=file_get_contents($dir.'/zfs_snapsync.conf');
+    file_put_contents($dir.'/zfs_snapsync.conf',str_replace('tank/data:0G','tank/missing:0G',$cfg));
+    $absent=$scenario('auto-absent');
+    check($absent['state']==='failed' && $absent['coverage']['missing']===1 && !$absent['coverage']['failed'],'Absence requires a successful full inventory');
+    file_put_contents('/tmp/auto-zfs.json',json_encode($initial));
+    file_put_contents($dir.'/zfs_snapsync.conf',str_replace('tank/data:0G','tank/missing:0G,tank/data:0G',$cfg));
+    $partial=$scenario('auto-partial');
+    require_once $plugin.'/workspace-operation.php';
+    check($partial['coverage']['created']===1 && $partial['coverage']['missing']===1
+        && zfsas_workspace_operation($partial)['stateLabel']==='Partial coverage','Partial coverage hidden');
+    check(zfsas_workspace_operation($partial)['url']==='/Settings/ZFSSnapSync?section=automation',
+        'Auto creation routed to the replication workflow');
+    $query=['operation_id'=>'coordinator:'.$partial['id'],'stage'=>'policy','stage_offset'=>'0'];
+    $output=shell_exec(escapeshellarg(PHP_BINARY).' -r '.escapeshellarg('$_GET=json_decode($argv[1],true);require $argv[2];')
+        .' '.escapeshellarg(json_encode($query)).' '.escapeshellarg($plugin.'/operation-detail.php'));
+    check(preg_match('/ZFSAS_JSON_BEGIN\s*(.*?)\s*ZFSAS_JSON_END/s',$output,$match),'Missing policy response');
+    $detail=json_decode($match[1],true,64,JSON_THROW_ON_ERROR);
+    check($detail['ok'] && $detail['checklist']['page']['stage']==='policy'
+        && $detail['checklist']['page']['rows'][0]['dataset']==='Configured datasets'
+        && $detail['checklist']['page']['rows'][0]['state']==='failed','Auto policy stage unavailable or incorrect');
+    $empty=$initial; $empty['snapshots']=new stdClass();
+    file_put_contents('/tmp/auto-zfs.json',json_encode($empty));
+    file_put_contents($dir.'/zfs_snapsync.conf',str_replace('tank/data:0G','tank/data:100G',$cfg));
+    $blocked=$scenario('auto-no-capacity');
+    check($blocked['state']==='failed' && $blocked['coverage']['deferred']===1 && !$blocked['coverage']['created'],'Capacity skip reported success '.json_encode($blocked).file_get_contents('/var/log/zfs_snapsync.log'));
+    file_put_contents($dir.'/zfs_snapsync.conf',$cfg);
     // Lifecycle draining must not deadlock the policy driver on its child.
     file_put_contents('/tmp/auto-zfs.json',json_encode($initial));file_put_contents('/tmp/block-auto-mutation','1');
     $receipt=rpc(['action'=>'auto','commandId'=>'drain-individual-auto']);
@@ -110,7 +159,7 @@ try {
     file_put_contents($dir.'/zfs_snapsync.conf',"\nDRY_RUN=\"1\"\n",FILE_APPEND);
     $receipt=rpc(['action'=>'auto','commandId'=>'dry-individual-auto']);
     $dry=until(function()use($receipt){foreach(rpc(['action'=>'status'])['runs'] as $r)if($r['id']===$receipt['runId']&&in_array($r['state'],['complete','failed'],true))return $r;return false;});
-    check($dry['state']==='complete' && count($dry['tasks'])===1 && json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations']===[],'Dry Run granted a mutation');
+    check($dry['taskStatus'][0]['result']['coverage']['preview']===1 && $dry['state']==='complete' && count($dry['tasks'])===1 && json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations']===[],'Dry Run granted a mutation');
     file_put_contents($dir.'/zfs_snapsync.conf',"\nDRY_RUN=\"0\"\n",FILE_APPEND);
     file_put_contents('/tmp/auto-zfs.json',json_encode($initial));file_put_contents('/tmp/block-auto-mutation','1');
     $receipt=rpc(['action'=>'auto','commandId'=>'cancel-individual-auto']);
@@ -128,6 +177,17 @@ try {
     until(function()use($receipt){foreach(rpc(['action'=>'status'])['runs'] as $r)if($r['id']===$receipt['runId'])return $r['state']==='canceled';return false;});
     check(json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations']===[],'Canceled Auto child mutated storage');
     rpc(['action'=>'resume']);unlink('/tmp/auto-mutation-entered');
+    // With no cleanup to perform the first child is a creation, recorded as
+    // a finalize task. Cancellation must still apply to the whole Auto run.
+    file_put_contents('/tmp/auto-zfs.json',json_encode($empty));
+    $receipt=rpc(['action'=>'auto','commandId'=>'cancel-auto-creation']);
+    until(fn()=>is_file('/tmp/auto-mutation-entered'));
+    rpc(['action'=>'cancel','runId'=>$receipt['runId']]);
+    until(fn()=>rpc(['action'=>'status','runId'=>$receipt['runId']])['runs'][0]['state']==='canceled');
+    check(rpc(['action'=>'status'])['autoPaused'] && json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations']===[],
+        'Canceled snapshot creation did not stop and pause');
+    rpc(['action'=>'resume']);unlink('/tmp/auto-mutation-entered');
+    file_put_contents('/tmp/auto-zfs.json',json_encode($initial));
     $receipt=rpc(['action'=>'auto','commandId'=>'lost-auto-policy']);
     until(fn()=>is_file('/tmp/auto-mutation-entered'));
     $detail=rpc(['action'=>'operation_detail','runId'=>$receipt['runId']]);

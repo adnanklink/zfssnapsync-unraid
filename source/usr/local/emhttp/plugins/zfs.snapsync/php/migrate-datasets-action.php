@@ -27,7 +27,7 @@ if ($action !== 'start') {
 
 $dataset = zfsas_migrate_trim($_POST['dataset'] ?? '');
 $error = null;
-if (!zfsas_migrate_start($dataset, $error)) {
+if (!zfsas_migrate_start($dataset, $_POST['review'] ?? '', $error)) {
     zfsas_emit_marked_json([
         'ok' => false,
         'error' => $error ?: 'Unable to start the dataset migrator.',

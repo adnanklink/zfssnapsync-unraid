@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__.'/config-service.php';
 /** Recheck journal authority immediately before an adapter mutates ZFS. */
 trait ZfsasCoordinatorDeleteAuthority
 {
@@ -41,6 +42,7 @@ trait ZfsasCoordinatorDeleteAuthority
             if (!$parent || $parent['runId'] !== $ownerId
                 || ($parent['parameters']['batch']['action'] ?? '') !== 'delete'
                 || empty($parent['parameters']['batch']['approvedAt'])
+                || ($parent['parameters']['batch']['configRevision'] ?? '') !== zfsas_config_revision('/boot/config/plugins/zfs.snapsync')
                 || ($item['deletionTaskId'] ?? '') !== ($parameters['cleanupOriginTaskId'] ?? $taskId) || $item['state'] !== 'deleting'
                 || empty($item['spec']['candidate']) || $item['spec']['snapshot'] !== $job['SNAPSHOT']
                 || $item['spec']['guid'] !== $job['SNAPSHOT_GUID']) {

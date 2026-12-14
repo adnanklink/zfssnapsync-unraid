@@ -14,7 +14,8 @@ if (!defined('ZFSAS_JSON_END')) {
 
 function zfsas_is_valid_dataset_name($dataset)
 {
-    return preg_match('/^[A-Za-z0-9._\/:+\-]+$/', (string) $dataset) === 1;
+    return is_string($dataset) && strlen($dataset)<=255
+        && preg_match('/^[A-Za-z0-9][A-Za-z0-9_.:+-]*(?:\/(?!\.{1,2}(?:\/|$))[A-Za-z0-9_.:+-]+)*$/D',$dataset)===1;
 }
 
 function zfsas_get_csrf_token()

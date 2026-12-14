@@ -10,14 +10,9 @@ try {
         $found = null;
         foreach ($jobs as $job) { if ($job['id'] === $id) { $found = $job; break; } }
         $job = $found ?? ['id'=>'000000000000', 'frequency'=>'6h'];
-        $base = $pair['send'];
-        if ($found) {
-            $mapping = json_decode($base['SEND_SCHEDULE_SPECS'], true, 64, JSON_THROW_ON_ERROR);
-            $mapping[$id] = zfsas_send_schedule_spec($base, $found);
-            $base['SEND_SCHEDULE_SPECS'] = json_encode($mapping, JSON_THROW_ON_ERROR);
-        }
+        $previous = $found ? zfsas_send_schedule_spec($pair['send'],$found) : null;
         $job['frequency'] = $_GET['frequency'] ?? $job['frequency'];
-        $spec = zfsas_send_schedule_save($base, $job, ['convert'=>$_GET['convert'] ?? '', 'time'=>$_GET['time'] ?? '00:00', 'day'=>$_GET['day'] ?? '0'], !$found, time());
+        $spec = zfsas_send_schedule_save($previous, $job, ['convert'=>$_GET['convert'] ?? '', 'time'=>$_GET['time'] ?? '00:00', 'day'=>$_GET['day'] ?? '0'], time());
     } elseif (isset($_GET['spec'])) {
         if (!is_string($_GET['spec']) || strlen($_GET['spec']) > 4096) { throw new InvalidArgumentException('Invalid schedule specification.'); }
         $spec = ZfsasSchedule::validate(json_decode($_GET['spec'], true, 32, JSON_THROW_ON_ERROR));

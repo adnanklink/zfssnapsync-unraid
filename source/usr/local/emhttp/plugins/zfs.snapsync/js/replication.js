@@ -235,12 +235,6 @@ const pageOptions = JSON.parse(document.getElementById('replication-options').te
       if (job.canCancel) {
         html += '<button type="button" class="btn zfsas-send-cancel-job" data-job-id="' + escapeHtml(job.id || '') + '">Cancel</button>';
         html += '<a class="btn" href="' + escapeHtml(job.logDownloadUrl || buildQueueLogDownloadUrl(job.id || '')) + '">Download Log</a>';
-      } else if (job.canRetry) {
-        html += '<a class="btn" href="' + escapeHtml(job.logDownloadUrl || buildQueueLogDownloadUrl(job.id || '')) + '">Download Log</a>';
-        html += '<button type="button" class="btn zfsas-send-retry-job" data-job-id="' + escapeHtml(job.id || '') + '">Retry</button>';
-        if (job.canClear) {
-          html += ' <button type="button" class="btn zfsas-send-clear-job" data-job-id="' + escapeHtml(job.id || '') + '">Confirm Clear</button>';
-        }
       } else if (job.canClear) {
         html += '<a class="btn" href="' + escapeHtml(job.logDownloadUrl || buildQueueLogDownloadUrl(job.id || '')) + '">Download Log</a>';
         html += '<button type="button" class="btn zfsas-send-clear-job" data-job-id="' + escapeHtml(job.id || '') + '">Confirm Clear</button>';
@@ -641,9 +635,16 @@ const pageOptions = JSON.parse(document.getElementById('replication-options').te
           if(data.recoveryRequired?.length===1 && window.ZfsasRecovery){const recovery=data.recoveryRequired[0];ZfsasRecovery.open(recovery.runId,recovery.scheduleId,runButton);}
           loadQueueJobs();
         },
-        function (error) {
+        function (error, data) {
           runBusy = false;
           runButton.disabled = false;
+          if (data?.runs && data.commandId === pendingRunCommand) {
+            pendingRunCommand = null;
+            if (data.recoveryRequired?.length === 1 && window.ZfsasRecovery) {
+              const recovery = data.recoveryRequired[0];
+              ZfsasRecovery.open(recovery.runId, recovery.scheduleId, runButton);
+            }
+          }
           setRunStatus('Manual ZFS send start failed: ' + error.message, true);
         }
       );
@@ -652,14 +653,13 @@ const pageOptions = JSON.parse(document.getElementById('replication-options').te
 
   if (queueRowsBody) {
     queueRowsBody.addEventListener('click', function (event) {
-      var retryButton = event.target.closest('.zfsas-send-retry-job');
       var clearButton = event.target.closest('.zfsas-send-clear-job');
       var cancelButton = event.target.closest('.zfsas-send-cancel-job');
-      var button = retryButton || clearButton || cancelButton;
-      var action = retryButton ? 'retry' : (clearButton ? 'clear_failed' : (cancelButton ? 'cancel' : ''));
-      var successMessage = retryButton ? 'Send job queued for retry.' : (clearButton ? 'Failed send job cleared from the queue.' : 'Send job canceled. It will stay in the queue until you clear it.');
+      var button = clearButton || cancelButton;
+      var action = clearButton ? 'clear_failed' : 'cancel';
+      var successMessage = clearButton ? 'Failed send job cleared from the queue.' : 'Send job canceled. It will stay in the queue until you clear it.';
 
-      if (!button || action === '') {
+      if (!button) {
         return;
       }
 

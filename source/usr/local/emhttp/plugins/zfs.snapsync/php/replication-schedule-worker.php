@@ -22,7 +22,10 @@ try{
             $members=zfsas_replication_membership($p['job']);
             $context=zfsas_receiver_context($p['job'],$p['receiverConfig'] ?? []);
             if ($context['capture']!==null) {$p['receiverCapture']=$context['capture'];}
-            $result=zfsas_recovery_preflight($p['job'],$members,$context['read']);
+            $pair=zfsas_config_read_pair('/boot/config/plugins/zfs.snapsync');
+            if ($p['revision']!==$pair['revision']) throw new InvalidArgumentException('Configuration changed during receiver inspection.');
+            zfsas_check_receiver_scope($p['job'],$context['endpoint'],$pair['auto']);
+            $result=zfsas_recovery_preflight($p['job'],$members,$context['read'],$context['endpoint']);
             if($result===null){
                 $plan=zfsas_replication_schedule_plan($p,null,$members);zfsas_replication_publish_plan($plan,$sequence);
                 $result=['outcome'=>'success','message'=>'Captured fixed dataset membership and scheduled child tasks.'];

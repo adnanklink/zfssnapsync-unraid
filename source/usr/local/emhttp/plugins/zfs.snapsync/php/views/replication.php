@@ -25,7 +25,7 @@
 <div id="replication-job-list"></div>
 <div id="replication-job-storage" hidden><div id="zfsas_send_jobs_body">            <?php foreach (array_merge($formJobs, [['id'=>'', 'source'=>'', 'destination'=>'', 'frequency'=>'6h', 'children'=>'0', 'transport'=>'local', 'threshold'=>'100G']]) as $index => $job) : ?>
               <<?php echo $job['id'] === '' ? 'template id="job-template"' : 'div'; ?>>
-              <div data-job data-source-keep="<?php echo $job['id'] === '' ? 3 : (int)zfsas_source_policy($config,$job)['keep']; ?>">
+              <div data-job data-source-keep="<?php echo $job['id'] === '' ? 3 : (int)zfsas_source_policy($config,$job,$sourcePolicies)['keep']; ?>">
                 <div class="zfsas-send-field">
                   <input type="hidden" name="job_id[<?php echo (int) $index; ?>]" value="<?php echo zfsas_send_h($job['id']); ?>">
                   <select name="job_source[<?php echo (int) $index; ?>]" class="zfsas-send-select" required>
@@ -64,7 +64,7 @@
                 </div>
                 <div class="zfsas-send-field"><input class="zfsas-send-input" name="job_threshold[<?php echo (int) $index; ?>]" value="<?php echo zfsas_send_h($job['threshold']); ?>"></div>
                 <div class="zfsas-send-field">
-                  <?php $cleanupMode=zfsas_send_cleanup_mode($config,$job); ?>
+                  <?php $cleanupMode=zfsas_send_cleanup_mode($config,$job,$cleanupPolicies); ?>
                   <select class="zfsas-send-select" name="job_cleanup_policy[<?php echo (int)$index; ?>]">
                     <option value="retention_only" <?php echo $cleanupMode==='retention_only'?'selected':''; ?>>Preserve retained snapshots</option>
                     <option value="older_anchors" <?php echo $cleanupMode==='older_anchors'?'selected':''; ?>>Delete older retained snapshots when space is needed</option>
@@ -169,9 +169,7 @@
 <script type="application/json" id="replication-options"><?php echo json_encode([$saveApiUrl, $runApiUrl, $queueStatusApiUrl, $queueStreamApiUrl, $queueActionApiUrl, $queueLogDownloadApiUrl], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?></script>
 <script src="/plugins/zfs.snapsync/js/source-retention.js?v=<?= (int) filemtime(__DIR__ . '/../../js/source-retention.js') ?>"></script>
 <script src="/plugins/zfs.snapsync/js/replication.js?v=<?= (int) filemtime(__DIR__ . '/../../js/replication.js') ?>"></script>
-<script id="send-schedule-specs" type="application/json"><?php
-$displaySpecs = [];
-foreach ($formJobs as $job) { $displaySpecs[$job['id']] = zfsas_send_schedule_spec($config, $job); }
+<script id="send-schedule-specs" data-timezone="<?= zfsas_send_h(ZfsasSchedule::hostTimezone()->getName()) ?>"  type="application/json"><?php
 echo json_encode($displaySpecs ?: new stdClass(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 ?></script>
 <script src="/plugins/zfs.snapsync/js/send-schedule.js"></script>

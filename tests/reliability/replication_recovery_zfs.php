@@ -18,7 +18,7 @@ file_put_contents($fixture.'/data/payload',random_bytes(32*1048576));file_put_co
 z(['snapshot','-r',$source.'@A']);pipeline($source.'/child@A',$dest.'/child',$source.'/child@base');pipeline($source.'@A',$dest,$source.'@base',true);
 z(['snapshot',$source.'@B']);z(['snapshot',$argv[2].'@unrelated']);
 check(trim(z(['get','-H','-o','value','receive_resume_token',$dest]))!=='-','Interrupted fixture lacks resume token');
-exec('/bin/mount -t tmpfs -o size=8m tmpfs /boot',$output,$code);check($code===0,'Cannot isolate flash');
+exec('/bin/mount -t tmpfs -o size=8m,mode=0755 tmpfs /boot',$output,$code);check($code===0,'Cannot isolate flash');
 $config='/boot/config/plugins/zfs.snapsync';mkdir($config,0770,true);
 $job=['id'=>$schedule,'source'=>$source,'destination'=>$dest,'frequency'=>'1d','threshold'=>'0G','children'=>'1','transport'=>'local'];
 $send=zfsas_send_defaults();$send['SEND_JOBS']=zfsas_send_render_jobs_string([$job]);$send['SEND_RATE_LIMIT']='0';

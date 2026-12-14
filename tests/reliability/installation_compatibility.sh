@@ -32,6 +32,7 @@ text=Path('zfs.snapsync.plg.in').read_text().replace('__VERSION__','fixture').re
 root=ET.fromstring(text)
 script=next(node.find('INLINE').text for node in root.findall('FILE') if node.get('Run')=='/bin/bash' and node.get('Method') is None)
 Path('/tmp/install-manifest.sh').write_text(script)
+Path('/tmp/remove-manifest.sh').write_text(next(node.find('INLINE').text for node in root.findall('FILE') if node.get('Method')=='remove'))
 PY
 expect_failure() {
   if bash /tmp/install-manifest.sh >/tmp/install-output 2>/tmp/install-hidden-errors; then cat /tmp/install-output; echo 'Unexpected installation success' >&2; exit 1; fi
@@ -117,3 +118,56 @@ bash /tmp/install-manifest.sh >/tmp/install-output 2>/tmp/install-hidden-errors 
 grep -q 'zfs_snapsync_coordinator watchdog' /etc/cron.d/zfs_snapsync
 [[ ! -e /tmp/webgui-restarted ]]
 echo 'PASS: WebGUI stays running, stdout-only errors, busy preflight preserves release, failed/skipped hook barriers survive, watchdog preserves blockers, idle retry succeeds without manual flag removal'
+
+[[ "$(grep -c 'coordinator watchdog' /etc/cron.d/zfs_snapsync)" == 1 ]]
+printf '#!/bin/bash\nexit 11\n' > /etc/rc.d/rc.crond
+chmod +x /etc/rc.d/rc.crond
+status=0
+"$plugin/scripts/sync-cron.sh" >/tmp/cron-output 2>&1 || status=$?
+[[ "$status" == 11 ]] && ! grep -q 'refreshed' /tmp/cron-output || exit 1
+rm /etc/rc.d/rc.crond
+mv /tmp/install-bin/update_cron /tmp/other-cron
+if "$plugin/scripts/sync-cron.sh" >/tmp/cron-output 2>&1; then exit 1; fi
+grep -q 'No cron refresh' /tmp/cron-output
+mv /tmp/other-cron /tmp/install-bin/update_cron
+cat > /tmp/install-bin/removepkg <<'WORKER'
+#!/bin/bash
+set -eu
+[[ "$(cat /boot/config/plugins/zfs.snapsync/maintenance)" == removal ]]
+[[ ! -e /etc/cron.d/zfs_snapsync ]]
+: >/tmp/removal-attempt
+if [[ -e /tmp/fail-remove ]]; then exit 27; fi
+rm /var/log/packages/zfs-snapsync-fixture
+WORKER
+chmod +x /tmp/install-bin/removepkg
+# Active legacy workers block both package actions and survive the attempt.
+setsid /usr/local/sbin/zfs_snapsync_send_worker &
+worker=$!
+sleep .1
+if bash /tmp/remove-manifest.sh >/tmp/remove-output; then exit 1; fi
+kill -0 "$worker"
+[[ ! -e /tmp/removal-attempt && ! -e "$config/maintenance" ]]
+kill -- -"$worker"
+wait "$worker" || true
+: > /tmp/fail-remove
+status=0
+bash /tmp/remove-manifest.sh || status=$?
+[[ "$status" == 27 && "$(cat "$config/maintenance")" == removal && -f "$plugin/php/coordinator-daemon.php" ]]
+rm /tmp/fail-remove
+bash /tmp/install-manifest.sh
+[[ ! -e "$config/maintenance" && -e /etc/cron.d/zfs_snapsync ]]
+cp "$config/zfs-snapsync-fixture-noarch-1.txz" /tmp/original.txz
+bash /tmp/remove-manifest.sh
+[[ ! -e "$config/maintenance" && ! -e /etc/cron.d/zfs_snapsync ]]
+cp /tmp/original.txz "$config/zfs-snapsync-fixture-noarch-1.txz"
+printf unrelated > "$config/maintenance"
+expect_failure
+if php "$plugin/php/coordinator-lifecycle.php" activate; then exit 1; fi
+[[ "$(cat "$config/maintenance")" == unrelated ]]
+: > "$config/maintenance"
+bash /tmp/install-manifest.sh
+[[ ! -e "$config/maintenance" && -f /var/run/zfs-snapsync-coordinator/installation-ready ]]
+# An idle legacy wake-up must not even load settings or relaunch a watchdog.
+printf 'exit 75\n' > "$plugin/scripts/ops-queue-lib.sh"
+bash source/usr/local/sbin/zfs_snapsync_queue_kicker
+echo 'PASS: one watchdog, inactive legacy path, cron, removal, refusal, interrupted reinstall and barrier ownership'

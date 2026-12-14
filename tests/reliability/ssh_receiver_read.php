@@ -53,7 +53,14 @@ function trust($key): void {
 }
 function server($key) {
     $root='/tmp/ssh-read-fixture';
-    file_put_contents($root.'/sshd.conf',"Port 22991\nListenAddress 127.0.0.1\nHostKey $root/$key\nPidFile $root/sshd.pid\nAuthorizedKeysFile $root/client.pub\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nAllowUsers receiver\nLogLevel VERBOSE\n");
+    // Two simulated machines share one container. Give the remote host its
+    // own /tmp lock directory, just as it would have on a separate kernel.
+    file_put_contents($root.'/remote-host', <<<'SH'
+#!/bin/bash
+exec /bin/sh -c "${SSH_ORIGINAL_COMMAND//\/tmp\/zfs-snapsync-ops/\/tmp\/snapsync-fixture-remote-ops}"
+SH);
+    chmod($root.'/remote-host',0755);
+    file_put_contents($root.'/sshd.conf',"Port 22991\nListenAddress 127.0.0.1\nHostKey $root/$key\nPidFile $root/sshd.pid\nAuthorizedKeysFile $root/client.pub\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nAllowUsers receiver\nForceCommand $root/remote-host\nLogLevel VERBOSE\n");
     $p=proc_open(['/usr/sbin/sshd','-D','-e','-f',$root.'/sshd.conf'],[0=>['file','/dev/null','r'],1=>['file',$root.'/server.log','a'],2=>['file',$root.'/server.log','a']],$pipes);
     for($i=0;$i<100;$i++) {$socket=@fsockopen('127.0.0.1',22991,$errno,$error,.05);if($socket){fclose($socket);return $p;}usleep(20000);}
     throw new RuntimeException('SSH fixture did not start: '.file_get_contents($root.'/server.log'));

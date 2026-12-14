@@ -84,35 +84,10 @@ function zfsas_ops_failed_send_log_download_url($jobId)
     return '/plugins/zfs.snapsync/php/send-log-download.php?job_id=' . rawurlencode((string) $jobId);
 }
 
-function zfsas_ops_runtime_dir()
-{
-    return '/var/run/zfs-snapsync-ops';
-}
-
-function zfsas_ops_delete_queue_daemon_pid_path()
-{
-    return zfsas_ops_runtime_dir() . '/delete-worker/daemon.pid';
-}
-
-function zfsas_ops_send_schedule_state_file()
-{
-    return zfsas_ops_plugin_config_dir() . '/send_schedule_state.state';
-}
-
-function zfsas_ops_apply_owner($path)
-{
-    @chown($path, 'nobody');
-    @chgrp($path, 'users');
-}
-
 function zfsas_ops_ensure_dir($path)
 {
-    if (!is_dir($path)) {
-        @mkdir($path, 0775, true);
-    }
-    @chmod($path, 0775);
-    zfsas_ops_apply_owner($path);
-    return is_dir($path);
+    zfsas_private_directory($path);
+    return true;
 }
 
 function zfsas_ops_ensure_storage_dirs()
@@ -126,6 +101,7 @@ function zfsas_ops_ensure_storage_dirs()
 
 function zfsas_ops_kv_escape($value)
 {
+    $value = str_replace(["\r", "\n"], ' ', (string) $value);
     $value = str_replace('\\', '\\\\', (string) $value);
     $value = str_replace('"', '\\"', $value);
     return $value;
@@ -196,14 +172,14 @@ function zfsas_ops_write_job_file_unlocked($path, $payload)
     }
 
     $tmp = tempnam($dir, '.job-');
-    $written = $tmp === false ? false : @file_put_contents($tmp, implode(PHP_EOL, $lines) . PHP_EOL);
-    if ($written === false || !@rename($tmp, $path)) {
+    $content = implode(PHP_EOL, $lines) . PHP_EOL;
+    if ($tmp === false || file_put_contents($tmp, $content) !== strlen($content) || !rename($tmp, $path)) {
         if ($tmp) { @unlink($tmp); }
         return false;
     }
 
     @chmod($path, 0640);
-    zfsas_ops_apply_owner($path);
+    zfsas_trusted_file($path);
     return true;
 }
 
@@ -412,30 +388,6 @@ function zfsas_ops_delete_queue_active_rows()
     return $rows;
 }
 
-function zfsas_ops_delete_queue_daemon_running()
-{
-    $path = zfsas_ops_delete_queue_daemon_pid_path();
-    if (!is_file($path)) {
-        return false;
-    }
-
-    $pid = (int) trim((string) @file_get_contents($path));
-    return $pid > 1 && zfsas_ops_process_alive($pid);
-}
-
-function zfsas_ops_start_delete_queue_daemon(&$error = null)
-{
-    $error = null;
-    try {
-        require_once __DIR__ . '/coordinator-client.php';
-        zfsas_coordinator_ensure();
-        $response = zfsas_coordinator_request(['action' => 'delete']);
-        if (!$response['ok']) { throw new RuntimeException($response['error']); }
-        return true;
-    } catch (Throwable $exception) { $error = $exception->getMessage(); return false; }
-
-}
-
 function zfsas_ops_delete_queue_command_line($payload)
 {
     $parts = ['ENQUEUE3'];
@@ -463,34 +415,6 @@ function zfsas_ops_delete_queue_command_line($payload)
     }
 
     return implode("\t", $parts);
-}
-
-function zfsas_ops_append_delete_queue_inbox($line)
-{
-    $lockPath = zfsas_ops_delete_queue_inbox_lock_path();
-    $inboxPath = zfsas_ops_delete_queue_inbox_path();
-
-    $lockHandle = @fopen($lockPath, 'c');
-    if (!is_resource($lockHandle)) {
-        return false;
-    }
-
-    if (!@flock($lockHandle, LOCK_EX)) {
-        @fclose($lockHandle);
-        return false;
-    }
-
-    $written = @file_put_contents($inboxPath, $line . PHP_EOL, FILE_APPEND);
-    @flock($lockHandle, LOCK_UN);
-    @fclose($lockHandle);
-
-    if ($written === false) {
-        return false;
-    }
-
-    @chmod($inboxPath, 0660);
-    zfsas_ops_apply_owner($inboxPath);
-    return true;
 }
 
 function zfsas_ops_list_jobs($types = null)
@@ -532,39 +456,6 @@ function zfsas_ops_list_jobs($types = null)
     });
 
     return $jobs;
-}
-
-function zfsas_ops_pool_prep_has_active_dependents($prepJobId, $files = null)
-{
-    $prepJobId = (string) $prepJobId;
-    if ($prepJobId === '') {
-        return false;
-    }
-
-    if (!is_array($files)) {
-        $files = glob(zfsas_ops_jobs_dir() . '/*.job');
-    }
-    if (!is_array($files)) {
-        return false;
-    }
-
-    foreach ($files as $path) {
-        $job = zfsas_ops_parse_job_file($path);
-        if (!is_array($job)) {
-            continue;
-        }
-        if ((string) ($job['JOB_TYPE'] ?? '') !== 'send') {
-            continue;
-        }
-        if ((string) ($job['PREP_JOB_ID'] ?? '') !== $prepJobId) {
-            continue;
-        }
-        if (in_array((string) ($job['STATE'] ?? ''), ['queued', 'running', 'retry_wait'], true)) {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 function zfsas_ops_send_job_progress_percent($job)
@@ -717,12 +608,6 @@ function zfsas_ops_send_job_step_parts($job)
     ];
 }
 
-function zfsas_ops_send_job_step_label($job)
-{
-    $parts = zfsas_ops_send_job_step_parts($job);
-    return (string) ($parts['label'] ?? '');
-}
-
 function zfsas_ops_send_job_state_label($job)
 {
     $state = (string) ($job['STATE'] ?? 'queued');
@@ -805,7 +690,7 @@ function zfsas_ops_send_queue_status_payload($limit = 120, $activityOrder = fals
             'stepTotal' => (int) ($step['total'] ?? 0),
             'retryAt' => (string) ($job['RETRY_AT'] ?? '0'),
             'recoveryRequired' => (string) ($job['RECOVERY_REQUIRED'] ?? '0') === '1',
-            'canRetry' => ((string) ($job['STATE'] ?? '') === 'failed' && (string) ($job['CANCELLED_BY_USER'] ?? '0') !== '1' && (string) ($job['RECOVERY_REQUIRED'] ?? '0') !== '1'),
+            'canRetry' => false,
             'canClear' => ((string) ($job['STATE'] ?? '') === 'failed'),
             'canCancel' => in_array((string) ($job['STATE'] ?? ''), ['queued', 'running', 'retry_wait'], true),
             'logDownloadUrl' => ((string) ($job['JOB_ID'] ?? '') !== '')
@@ -995,141 +880,6 @@ function zfsas_ops_send_job_raw_message($job)
     return $error !== '' ? $error : $message;
 }
 
-function zfsas_ops_schedule_state_read()
-{
-    $path = zfsas_ops_send_schedule_state_file();
-    if (!is_file($path)) {
-        return [];
-    }
-
-    $raw = @file_get_contents($path);
-    if (!is_string($raw) || $raw === '') {
-        return [];
-    }
-
-    $result = [];
-    foreach (preg_split('/\r?\n/', trim($raw)) as $line) {
-        $line = trim((string) $line);
-        if ($line === '') {
-            continue;
-        }
-        $parts = explode('|', $line, 2);
-        if (count($parts) !== 2) {
-            continue;
-        }
-        $jobId = trim((string) $parts[0]);
-        $windowKey = trim((string) $parts[1]);
-        if ($jobId === '' || !preg_match('/^\d+$/', $windowKey)) {
-            continue;
-        }
-        $result[$jobId] = $windowKey;
-    }
-
-    return $result;
-}
-
-function zfsas_ops_schedule_state_write($payload)
-{
-    if (!zfsas_ops_ensure_storage_dirs()) {
-        return false;
-    }
-
-    $path = zfsas_ops_send_schedule_state_file();
-    $lines = [];
-    if (is_array($payload)) {
-        ksort($payload, SORT_NATURAL);
-        foreach ($payload as $jobId => $windowKey) {
-            $jobId = trim((string) $jobId);
-            $windowKey = trim((string) $windowKey);
-            if ($jobId === '' || !preg_match('/^\d+$/', $windowKey)) {
-                continue;
-            }
-            $lines[] = $jobId . '|' . $windowKey;
-        }
-    }
-
-    $written = @file_put_contents($path, implode("\n", $lines) . ($lines ? "\n" : ''));
-    if ($written === false) {
-        return false;
-    }
-
-    @chmod($path, 0640);
-    zfsas_ops_apply_owner($path);
-    return true;
-}
-
-function zfsas_ops_is_overlap_pair($source, $destination)
-{
-    $source = zfsas_send_trim($source);
-    $destination = zfsas_send_trim($destination);
-
-    if ($source === '' || $destination === '') {
-        return false;
-    }
-
-    return $source === $destination
-        || strpos($source . '/', $destination . '/') === 0
-        || strpos($destination . '/', $source . '/') === 0;
-}
-
-function zfsas_ops_schedule_job_id_from_snapshot_name($snapshotName, $prefixBase = 'snapsync-send-')
-{
-    $snapshotName = zfsas_send_trim($snapshotName);
-    $prefixBase = zfsas_send_trim($prefixBase);
-    if ($snapshotName === '' || $prefixBase === '') {
-        return '';
-    }
-
-    if (strpos($snapshotName, $prefixBase) !== 0) {
-        return '';
-    }
-
-    $remainder = substr($snapshotName, strlen($prefixBase));
-    if (preg_match('/^([a-f0-9]{12})-/', $remainder, $match) !== 1) {
-        return '';
-    }
-
-    return (string) $match[1];
-}
-
-function zfsas_ops_make_job_filename($jobId, $requestedEpoch)
-{
-    return sprintf('%010d-%s.job', (int) $requestedEpoch, preg_replace('/[^a-zA-Z0-9_.-]+/', '-', (string) $jobId));
-}
-
-function zfsas_ops_job_path($jobId, $requestedEpoch)
-{
-    return zfsas_ops_jobs_dir() . '/' . zfsas_ops_make_job_filename($jobId, $requestedEpoch);
-}
-
-function zfsas_ops_start_queue_kicker(&$error = null, $arguments = [])
-{
-    $error = null;
-    $script = '/usr/local/sbin/zfs_snapsync_queue_kicker';
-    $log = '/var/log/zfs_snapsync_send.log';
-
-    if (!is_file($script) || !is_executable($script)) {
-        $error = 'Queue kicker is missing or not executable.';
-        return false;
-    }
-
-    $command = 'nohup /bin/bash ' . escapeshellarg(__DIR__ . '/../scripts/detach-worker.sh') . ' ' . escapeshellarg($script);
-    foreach ($arguments as $argument) {
-        $command .= ' ' . escapeshellarg((string) $argument);
-    }
-    $command .= ' >> ' . escapeshellarg($log) . ' 2>&1 < /dev/null & echo $!';
-
-    $output = [];
-    $exitCode = 0;
-    @exec($command, $output, $exitCode);
-    if ($exitCode !== 0) {
-        $error = 'Unable to start the queue kicker.';
-        return false;
-    }
-
-    return true;
-}
-
 function zfsas_ops_dataset_send_activity_map()
 {
     $activity = [];
@@ -1227,62 +977,6 @@ function zfsas_ops_queue_pending_counts_by_dataset()
     return $counts;
 }
 
-function zfsas_ops_job_exists_for_window($scheduleJobId, $windowKey)
-{
-    foreach (zfsas_ops_list_jobs(['send']) as $job) {
-        if ((string) ($job['JOB_MODE'] ?? '') !== 'scheduled') {
-            continue;
-        }
-        if ((string) ($job['SCHEDULE_JOB_ID'] ?? '') !== (string) $scheduleJobId) {
-            continue;
-        }
-        if ((string) ($job['WINDOW_KEY'] ?? '') !== (string) $windowKey) {
-            continue;
-        }
-        return true;
-    }
-
-    return false;
-}
-
-function zfsas_ops_scheduled_job_blocked($scheduleJobId)
-{
-    if (is_file(zfsas_ops_control_path('paused', $scheduleJobId))) { return true; }
-    foreach (zfsas_ops_list_jobs(['send']) as $job) {
-        if ((string) ($job['JOB_MODE'] ?? '') !== 'scheduled') {
-            continue;
-        }
-        if ((string) ($job['SCHEDULE_JOB_ID'] ?? '') !== (string) $scheduleJobId) {
-            continue;
-        }
-        if (in_array((string) ($job['STATE'] ?? ''), ['queued', 'running', 'retry_wait', 'canceling'], true)) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-function zfsas_ops_find_matching_manual_send_job($snapshot, $destination)
-{
-    foreach (zfsas_ops_list_jobs(['send']) as $job) {
-        if ((string) ($job['JOB_MODE'] ?? '') !== 'manual_snapshot') {
-            continue;
-        }
-        if ((string) ($job['SOURCE_SNAPSHOT'] ?? '') !== (string) $snapshot) {
-            continue;
-        }
-        if ((string) ($job['DESTINATION_ROOT'] ?? '') !== (string) $destination) {
-            continue;
-        }
-        if (in_array((string) ($job['STATE'] ?? ''), ['queued', 'running', 'retry_wait'], true)) {
-            return $job;
-        }
-    }
-
-    return null;
-}
-
 function zfsas_ops_recent_send_jobs($limit = 100, $activityOrder = false)
 {
     $jobs = zfsas_ops_list_jobs(['send']);
@@ -1320,78 +1014,50 @@ function zfsas_ops_recent_send_jobs($limit = 100, $activityOrder = false)
     return array_slice($jobs, 0, max(1, (int) $limit));
 }
 
-function zfsas_ops_retry_send_job($jobId, &$error = null)
+// Old clients may post a retry for a retained record. These records have no
+// native receipt or approval. Only the coordinator can authorize a new run.
+function zfsas_ops_legacy_retry_error(string $jobId): string
 {
-    $error = null;
     foreach (zfsas_ops_list_jobs(['send']) as $job) {
-        if ((string) ($job['JOB_ID'] ?? '') !== (string) $jobId) {
-            continue;
+        if (($job['JOB_ID'] ?? '') !== $jobId) { continue; }
+        if (zfsas_ops_run_canceled($job)) {
+            return 'Canceled runs cannot be retried. Resume the schedule for a new run.';
         }
-        if ((string) ($job['STATE'] ?? '') !== 'failed') {
-            $error = 'Only failed send jobs can be retried.';
-            return false;
+        if (($job['RECOVERY_REQUIRED'] ?? '0') === '1') {
+            return 'Snapshot creation evidence is incomplete. Review the preserved snapshots and receiver before starting a new run.';
         }
-        if (($job['RECOVERY_REQUIRED'] ?? '0') === '1') { $error = 'Snapshot creation evidence is incomplete. Review the preserved snapshots and submit a new run.'; return false; }
-        if (zfsas_ops_run_canceled($job)) { $error = 'Canceled runs cannot be retried. Resume the schedule for a new run.'; return false; }
-        $job['STATE'] = 'queued';
-        $job['PHASE'] = 'queued';
-        $job['RETRY_AT'] = '0';
-        $job['LAST_ERROR'] = '';
-        $job['LAST_MESSAGE'] = 'Queued retry.';
-        $job['ATTENTION_REVISION'] = bin2hex(random_bytes(16));
-        $job['WORKER_PID'] = '';
-        $job['PROGRESS_PERCENT'] = '5';
-        if (!zfsas_ops_write_job_file($job['__path'], $job)) {
-            $error = 'Unable to update the send job for retry.';
-            return false;
-        }
-        return true;
+        return 'This legacy send cannot be retried. Check the receiver for interrupted work before starting a new run in Backup copies or Snapshot Manager.';
     }
-
-    $error = 'Send job not found.';
-    return false;
+    return 'Send job not found.';
 }
 
 function zfsas_ops_clear_send_job($jobId, &$error = null)
 {
     $error = null;
-    foreach (zfsas_ops_list_jobs(['send']) as $job) {
-        if ((string) ($job['JOB_ID'] ?? '') !== (string) $jobId) {
-            continue;
+    $lock = zfsas_ops_state_lock();
+    if (!$lock) { $error = 'Unable to lock send state.'; return false; }
+    try {
+        foreach (zfsas_ops_list_jobs(['send']) as $job) {
+            if ((string) ($job['JOB_ID'] ?? '') !== (string) $jobId) {
+                continue;
+            }
+            if ((string) ($job['STATE'] ?? '') !== 'failed') {
+                $error = 'Only failed send jobs can be cleared.';
+                return false;
+            }
+            if (!zfsas_ops_delete_failed_send_log($jobId, $error)) {
+                return false;
+            }
+            if (!@unlink((string) ($job['__path'] ?? ''))) {
+                $error = 'Unable to remove the failed send job from the queue.';
+                return false;
+            }
+            return true;
         }
-        if ((string) ($job['STATE'] ?? '') !== 'failed') {
-            $error = 'Only failed send jobs can be cleared.';
-            return false;
-        }
-        if (!zfsas_ops_delete_failed_send_log($jobId, $error)) {
-            return false;
-        }
-        if (!@unlink((string) ($job['__path'] ?? ''))) {
-            $error = 'Unable to remove the failed send job from the queue.';
-            return false;
-        }
-        return true;
-    }
 
-    $error = 'Send job not found.';
-    return false;
-}
-
-function zfsas_ops_process_alive($pid)
-{
-    $pid = (int) $pid;
-    if ($pid <= 1) {
+        $error = 'Send job not found.';
         return false;
-    }
-
-    if (function_exists('posix_kill')) {
-        return @posix_kill($pid, 0);
-    }
-
-    $output = [];
-    $exitCode = 0;
-    @exec('kill -0 ' . (int) $pid . ' >/dev/null 2>&1', $output, $exitCode);
-    return $exitCode === 0;
+    } finally { flock($lock, LOCK_UN); fclose($lock); }
 }
 
 function zfsas_ops_signal_process($pid, $signal)
@@ -1410,22 +1076,6 @@ function zfsas_ops_signal_process($pid, $signal)
     $exitCode = 0;
     @exec('kill -' . $signal . ' ' . $pid . ' >/dev/null 2>&1', $output, $exitCode);
     return $exitCode === 0;
-}
-
-function zfsas_ops_wait_for_process_exit($pid, $timeoutMs)
-{
-    $pid = (int) $pid;
-    $timeoutMs = max(0, (int) $timeoutMs);
-    $deadline = microtime(true) + ($timeoutMs / 1000);
-
-    while (microtime(true) < $deadline) {
-        if (!zfsas_ops_process_alive($pid)) {
-            return true;
-        }
-        usleep(100000);
-    }
-
-    return !zfsas_ops_process_alive($pid);
 }
 
 function zfsas_ops_delete_failed_send_log($jobId, &$error = null)
@@ -1447,176 +1097,6 @@ function zfsas_ops_delete_failed_send_log($jobId, &$error = null)
         $error = 'Unable to remove the preserved send log.';
         return false;
     }
-
-    return true;
-}
-
-function zfsas_ops_snapshot_identity($snapshot)
-{
-    $snapshot = zfsas_send_trim($snapshot);
-    if ($snapshot === '') {
-        return null;
-    }
-
-    $output = [];
-    $exitCode = 0;
-    @exec(
-        'zfs get -H -p -o property,value creation,guid,createtxg ' . escapeshellarg($snapshot) . ' 2>/dev/null',
-        $output,
-        $exitCode
-    );
-
-    if ($exitCode !== 0) {
-        return null;
-    }
-
-    $identity = [
-        'creation' => '',
-        'guid' => '',
-        'createtxg' => '',
-    ];
-
-    foreach ($output as $line) {
-        $parts = preg_split('/\t+/', trim((string) $line));
-        if (!is_array($parts) || count($parts) < 2) {
-            continue;
-        }
-        $property = (string) $parts[0];
-        $value = (string) $parts[1];
-        if (array_key_exists($property, $identity)) {
-            $identity[$property] = $value;
-        }
-    }
-
-    return $identity;
-}
-
-function zfsas_ops_manual_send_job_id($snapshot, $destination)
-{
-    return 'manual-send-' . substr(sha1(trim((string) $snapshot) . '|' . trim((string) $destination)), 0, 16);
-}
-
-function zfsas_ops_enqueue_manual_send($dataset, $snapshot, $snapshotName, $destination, $createdEpoch, &$error = null)
-{
-    $gates = zfsas_ops_dataset_gates($dataset);
-    if ($gates === false) { $error = 'Dataset is in use by cleanup or another operation. Try again.'; return false; }
-    $lock = zfsas_ops_state_lock();
-    if (!$lock) { foreach ($gates as $gate) { fclose($gate); } $error = 'Unable to lock send queue.'; return false; }
-    try { return zfsas_ops_enqueue_manual_send_locked($dataset, $snapshot, $snapshotName, $destination, $createdEpoch, $error); }
-    finally { flock($lock, LOCK_UN); fclose($lock); foreach ($gates as $gate) { fclose($gate); } }
-}
-
-function zfsas_ops_enqueue_manual_send_locked($dataset, $snapshot, $snapshotName, $destination, $createdEpoch, &$error = null)
-{
-    $error = null;
-
-    if (!zfsas_ops_ensure_storage_dirs()) {
-        $error = 'ZFS send queue storage is unavailable.';
-        return false;
-    }
-
-    $existing = zfsas_ops_find_matching_manual_send_job($snapshot, $destination);
-    if (is_array($existing)) {
-        $error = 'That snapshot is already queued or running for the selected destination.';
-        return false;
-    }
-
-    $identity = zfsas_ops_snapshot_identity($snapshot);
-    if (!is_array($identity)) {
-        $error = 'Unable to read the selected snapshot identity from ZFS.';
-        return false;
-    }
-
-    $requestedEpoch = time();
-    $requestedAt = gmdate('Y-m-d\TH:i:s\Z', $requestedEpoch);
-    $jobId = zfsas_ops_manual_send_job_id($snapshot, $destination) . '-' . $requestedEpoch . '-' . bin2hex(random_bytes(4));
-    $path = zfsas_ops_job_path($jobId, $requestedEpoch);
-    $payload = [
-        'JOB_ID' => $jobId,
-        'REVISION' => '1',
-        'SEND_CONFIG_HASH' => hash('sha256', (string) @file_get_contents(zfsas_ops_plugin_config_dir() . '/zfs_send.conf')),
-        'JOB_TYPE' => 'send',
-        'JOB_MODE' => 'manual_snapshot',
-        'STATE' => 'queued',
-        'PHASE' => 'queued',
-        'REQUESTED_EPOCH' => (string) $requestedEpoch,
-        'REQUESTED_AT' => $requestedAt,
-        'QUEUE_SORT' => (string) $requestedEpoch,
-        'DATASET' => $dataset,
-        'SOURCE_ROOT' => $dataset,
-        'SOURCE_SNAPSHOT' => $snapshot,
-        'SOURCE_SNAPSHOT_NAME' => $snapshotName,
-        'SOURCE_SNAPSHOT_EPOCH' => (string) $createdEpoch,
-        'SOURCE_SNAPSHOT_GUID' => (string) ($identity['guid'] ?? ''),
-        'SOURCE_SNAPSHOT_CREATETXG' => (string) ($identity['createtxg'] ?? ''),
-        'DESTINATION_ROOT' => $destination,
-        'INCLUDE_CHILDREN' => '0',
-        'ATTEMPT_COUNT' => '0',
-        'RETRY_AT' => '0',
-        'LAST_ERROR' => '',
-        'LAST_MESSAGE' => 'Queued manual send.',
-        'WORKER_PID' => '',
-        'PROGRESS_PERCENT' => '5',
-        'MEMBER_COUNT' => '0',
-    ];
-
-    if (!zfsas_ops_write_job_file_unlocked($path, $payload)) {
-        $error = 'Unable to create the queued send job.';
-        return false;
-    }
-
-    return true;
-}
-
-function zfsas_ops_enqueue_snapshot_delete($dataset, $snapshotRow, $forceCheckpointDelete, &$error = null)
-{
-    $error = null;
-
-    if (!zfsas_ops_ensure_storage_dirs()) {
-        $error = 'Snapshot delete queue storage is unavailable.';
-        return false;
-    }
-
-    $snapshot = (string) ($snapshotRow['snapshot'] ?? '');
-    $snapshotName = (string) ($snapshotRow['snapshotName'] ?? '');
-    if ($snapshot === '' || $snapshotName === '') {
-        $error = 'Snapshot information is incomplete.';
-        return false;
-    }
-
-    if (empty($snapshotRow['deleteJobId']) && isset(zfsas_ops_delete_snapshot_map()[$snapshot])) {
-        return true;
-    }
-
-    $requestedEpoch = time();
-    $jobId = $snapshotRow['deleteJobId'] ?? ('delete-' . substr(sha1($snapshot), 0, 16) . '-' . $requestedEpoch);
-    $payload = [
-        'JOB_ID' => $jobId,
-        'REQUESTED_EPOCH' => (string) $requestedEpoch,
-        'QUEUE_SORT' => (string) (((int) ($snapshotRow['createdEpoch'] ?? $requestedEpoch) * 1000) + random_int(1, 999)),
-        'DATASET' => $dataset,
-        'SNAPSHOT' => $snapshot,
-        'SNAPSHOT_NAME' => $snapshotName,
-        'SNAPSHOT_EPOCH' => (string) ((int) ($snapshotRow['createdEpoch'] ?? 0)),
-        'SNAPSHOT_GUID' => (string) ($snapshotRow['guid'] ?? ''),
-        'SNAPSHOT_CREATETXG' => (string) ($snapshotRow['createtxg'] ?? ''),
-        'DELETE_POOL' => strtok($dataset, '/'),
-        'ESTIMATED_RECLAIM_BYTES' => (string) ((int) ($snapshotRow['writtenBytes'] ?? $snapshotRow['usedBytes'] ?? 0)),
-        'SEND_PROTECTED' => !empty($snapshotRow['sendProtected']) ? '1' : '0',
-        'DELETE_SCOPE' => 'snapshot',
-    ];
-
-    if (!empty($snapshotRow['sendScheduleJobId'])) {
-        $payload['SEND_SCHEDULE_JOB_ID'] = (string) $snapshotRow['sendScheduleJobId'];
-    }
-
-    if (!zfsas_ops_append_delete_queue_inbox(zfsas_ops_delete_queue_command_line($payload))) {
-        $error = 'Unable to queue the snapshot deletion.';
-        return false;
-    }
-
-    $daemonError = null;
-    if (empty($snapshotRow['deferWorker'])) { zfsas_ops_start_delete_queue_daemon($daemonError); }
 
     return true;
 }

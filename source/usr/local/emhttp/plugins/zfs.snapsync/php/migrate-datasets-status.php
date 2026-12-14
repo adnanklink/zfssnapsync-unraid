@@ -15,8 +15,20 @@ $datasets = zfsas_migrate_list_datasets($datasetError);
 $status = zfsas_migrate_current_status();
 $statusIsLive = (bool) (($status['isActive'] ?? false) || ($status['isStale'] ?? false));
 $preview = null;
+$docker = null;
+require_once __DIR__.'/migration-plan.php';
 if ($selectedDataset !== '' && (!$statusIsLive || zfsas_migrate_trim($status['DATASET'] ?? '') !== $selectedDataset)) {
     $preview = zfsas_migrate_preview_dataset($selectedDataset, $previewError);
+    if (!$previewError && $preview['eligibleBytes'] === null) {
+        $previewError = 'Could not measure all eligible folders. Check access, then preview again.';
+    }
+    if (!$previewError && !$datasetError && $preview['eligibleCount'] > 0) {
+        try {
+            $plan = zfsas_migration_plan($preview);
+            $preview['review'] = $plan['digest'];
+            $docker = ['daemonRunning'=>true,'runningContainers'=>$plan['containers'],'error'=>null];
+        } catch (Throwable $e) { $previewError = $e->getMessage(); }
+    }
 }
 
 zfsas_emit_marked_json([
@@ -27,6 +39,6 @@ zfsas_emit_marked_json([
     'datasets' => $datasets,
     'preview' => $preview,
     'status' => $status,
-    'docker' => zfsas_migrate_docker_preflight(),
+    'docker' => $docker,
     'logTail' => zfsas_migrate_status_log_tail(40),
 ]);

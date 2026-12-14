@@ -25,5 +25,18 @@ try {
  $state=ZfsasCoordinatorState::readCommitted('/tmp/zfs-snapsync-coordinator');
  check(count($state['runs'])===2 && !$state['schedules'],'Run Now consumed cadence or omitted a transport');
  check(count($first['runs'])===2 && $first['networkQueued']===true,'SSH Run Now did not use stable native receipts');
+ check($other['active']===2 && !$other['networkQueued'] && !$other['blocked'],'Coalesced work reported as new');
+ $paused=$config.'/send-control/paused';
+ @mkdir($paused,0700,true);
+ file_put_contents($paused.'/abcdef123456','pause');
+ $partial=$invoke('manual-send-partial');
+ check($partial['ok'] && $partial['active']===1 && $partial['blocked']===1 && str_contains($partial['message'],'1 paused'),'Mixed outcome hidden');
+ file_put_contents($paused.'/fedcba654321','pause');
+ $none=$invoke('manual-send-paused');
+ check(!$none['ok'] && $none['blocked']===2 && !$none['networkQueued'] && str_contains($none['error'],'2 paused'),'All-paused request reported success');
+ check($invoke('manual-send-endpoint')['runs']===$first['runs'],'Pause changed previously committed receipt');
+ file_put_contents($config.'/zfs_send.conf',"SEND_JOBS='broken'\n");
+ $broken=$invoke('manual-send-broken');
+ check(!$broken['ok'] && $broken['blocked']===1 && str_contains($broken['error'],'configuration'),'Invalid job reported as accepted or absent');
  echo "PASS: actual Run Now endpoint, stable receipts, overlap coalescing and preserved cadence\n";
 } finally {proc_terminate($daemon,15);proc_close($daemon);unlink($runner);}

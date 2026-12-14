@@ -54,11 +54,28 @@
     function changed() { timeVisibility(); clearTimeout(timer); timer = setTimeout(preview, 250); }
     row.addEventListener('input', changed); row.addEventListener('change', changed);
     pending.set(row, {refresh:preview, stop:() => { ++generation; controller?.abort(); clearTimeout(timer); }});
-    function timeVisibility() { ui.time.parentElement.hidden=!['1d','1w'].includes(frequency.value); ui.day.parentElement.hidden=frequency.value!=='1w'; }
+    function timeVisibility() {
+      const legacy = specIsPreserved(row);
+      ui.time.parentElement.hidden=legacy || !['1d','7d'].includes(frequency.value);
+      ui.day.parentElement.hidden=legacy || frequency.value!=='7d';
+    }
     timeVisibility(); preview();
   }
   document.getElementById('zfsas_send_form').addEventListener('zfsas:saved',event=>{if(event.detail.saved&&event.detail.settings?.SEND_SCHEDULE_SPECS)Object.assign(specs,JSON.parse(event.detail.settings.SEND_SCHEDULE_SPECS));});
-  window.ZfsasSendSchedule={attach};
+  function specIsPreserved(row) {
+    const convert=row.querySelector('[name^="job_convert["]');
+    return convert && !convert.checked;
+  }
+  function describe(row) {
+    const field=name=>row.querySelector('[name^="job_'+name+'["]');
+    const frequency=field('frequency');
+    const label=frequency.selectedOptions[0].textContent;
+    if (specIsPreserved(row)) return label+' (preserved legacy alignment)';
+    if (!['1d','7d'].includes(frequency.value)) return label;
+    const day=frequency.value==='7d'?' '+field('day').selectedOptions[0].textContent:'';
+    return label+day+' at '+field('time').value+' '+document.getElementById('send-schedule-specs').dataset.timezone;
+  }
+  window.ZfsasSendSchedule={attach,describe};
   const newFrequency = document.getElementById('new_job_frequency');
   if (newFrequency) controls(newFrequency.parentElement, 'new', '');
   body.querySelectorAll('[data-job]').forEach(attach);

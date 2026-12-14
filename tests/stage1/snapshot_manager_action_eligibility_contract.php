@@ -8,10 +8,6 @@ function fail_contract($message)
     exit(1);
 }
 
-if (!function_exists('zfsas_sm_actionable_snapshot_rows')) {
-    fail_contract('Snapshot Manager must define a server-side action eligibility filter');
-}
-
 $rows = [
     [
         'snapshot' => 'tank/appdata@already-held',
@@ -36,20 +32,34 @@ $rows = [
     ],
 ];
 
-$holdRows = zfsas_sm_actionable_snapshot_rows('hold', $rows, $skippedHold);
-if (array_column($holdRows, 'snapshot') !== ['tank/appdata@unheld']) {
-    fail_contract('server-side hold filtering must skip already-held and pending-delete snapshots');
+foreach ($rows as $index => &$row) {
+    $row['guid'] = (string) ($index + 1);
+    $row['identity'] = $row['snapshot'] . '#' . $row['guid'];
 }
-if ((int) $skippedHold !== 2) {
-    fail_contract('server-side hold filtering must report skipped ineligible rows');
+unset($row);
+foreach (['hold'=>'tank/appdata@unheld', 'release'=>'tank/appdata@already-held'] as $action => $eligible) {
+    $batch = zfsas_sm_new_batch('tank/appdata', $action, 'fixture');
+    foreach ($rows as $row) {
+        $batch['items'][] = array_intersect_key($row, array_flip(['snapshot','guid','identity']));
+    }
+    zfsas_sm_batch_review($batch, $rows);
+    $payload = zfsas_sm_batch_payload($batch);
+    $candidates = array_filter($payload['items'], fn($item) => $item['candidate']);
+    if ($payload['state'] !== 'review' || $payload['selected'] !== 3 || $payload['eligible'] !== 1
+        || $payload['counts']['skipped'] !== 2 || $payload['counts']['queued'] !== 1
+        || array_column($candidates, 'snapshot') !== [$eligible]) {
+        fail_contract("Incorrect $action eligibility or skipped counts");
+    }
+    if ($payload['items'][2]['reason'] !== 'Action already pending') {
+        fail_contract("Missing pending deletion explanation for $action");
+    }
 }
-
-$releaseRows = zfsas_sm_actionable_snapshot_rows('release', $rows, $skippedRelease);
-if (array_column($releaseRows, 'snapshot') !== ['tank/appdata@already-held']) {
-    fail_contract('server-side release filtering must skip unheld and pending-delete snapshots');
-}
-if ((int) $skippedRelease !== 2) {
-    fail_contract('server-side release filtering must report skipped ineligible rows');
+foreach (['delete','unknown'] as $action) {
+    $item = $rows[0];
+    try {
+        zfsas_sm_execute_item_action(['action'=>$action,'dataset'=>'tank/appdata'], $item, []);
+        fail_contract("Non-deletion worker accepted $action");
+    } catch (InvalidArgumentException $expected) {}
 }
 
 $actionPhp = file_get_contents($root . '/source/usr/local/emhttp/plugins/zfs.snapsync/php/snapshot-manager-action.php');

@@ -1,47 +1,56 @@
 # Verification
 
-Build the pinned PHP/Node/Chromium/Playwright runtime from the repository root:
+Build the test runtime at the repository root. The Dockerfile pins the PHP and
+Node base images, Chromium packages and Playwright dependency. A custom test
+image must also provide rsync for migration copy and verification cases.
 
 ```sh
 docker build -t snapsync-test-runtime:production-readiness -f tests/runtime/Dockerfile .
 python3 tests/run.py ci
+python3 tests/run.py flash
 ```
 
-The runner freezes one complete checkout, verifies its acceptance input digest,
-mounts that snapshot read-only and copies the plugin into a fresh
-container for every suite. Production-path fixture writes never target the host.
-It disables networking, records image ID, source revision, dirty state, acceptance input digest, exit
-codes and durations, and saves logs plus `results.json` under a unique `/tmp`
-directory. Nonzero exits, including skipped tests (77), are failures.
+The runner freezes a checkout, compares the acceptance input digest before and
+after capture, and runs each suite in a new network-isolated Docker container.
+It mounts the snapshot read-only and copies the plugin to its installed paths
+inside the container. It resolves the tag once and runs the inspected image ID.
+Use `SNAPSYNC_TEST_IMAGE` to select a prepared image.
 
-Groups: `unit`, `endpoints`, `browser`, `syntax`, `package`, `ci` (all five), `flash`, `zfs`,
-and `all`. `--filter substring` selects a focused suite; this is not full acceptance.
-`--output /new/path` selects an unused report directory. `SNAPSYNC_TEST_IMAGE`
-selects an explicitly prepared alternative image and its digest is recorded.
+Results go to a unique directory under `/tmp` or an unused path specified by
+`--output`. Keep `results.json` together with the unedited logs. The report
+records the image ID, input digest, Git revision and dirty flag, command, profile,
+exit code, duration in seconds and log SHA-256. Nonzero exits (including 77),
+PHP diagnostics, skip markers and missing PASS or OK markers fail verification.
+Look for zero `phpDiagnostics`, `skips` and `missingSuccess` for every suite.
 
-`flash` needs container mount capability, but does not expose host ZFS devices.
-Read-only flash suites mount `tests/runtime/boot` at `/boot:ro`. This fixture
-configures one fake Auto Snapshot dataset with scheduling disabled; the tests
-cannot initialize or change flash configuration.
-`zfs` and `all` additionally require an image with compatible ZFS userland,
-`/dev/zfs`, `ZFSAS_DISPOSABLE_POOL_TEST=1`, and an existing absolute
-`ZFSAS_POOL_FIXTURE_ROOT` dedicated to disposable file vdevs. The runner mounts a
-unique subdirectory at the same host/container path for each suite and records
-it in the report. Failed fixtures remain available for GUID-checked cleanup. Run them only on the dedicated
-acceptance host: containers share its ZFS kernel. The fixtures create uniquely
-named file-backed pools and must leave none behind. A missing prerequisite is a
-failure, never a successful skip. Host/SSH and soak acceptance remain separate
-release gates until their full harnesses are implemented.
+- `ci` combines `unit`, `endpoints`, `browser`, `syntax` and `package`.
+  A focused `--filter substring` run cannot satisfy a full acceptance gate.
+- `flash` uses disposable storage. Two suites copy `tests/runtime/boot` into
+  fresh root-owned Docker volumes, mount them read-only at `/boot`, verify
+  that mount and remove the volumes after execution. The third needs mount
+  capability to populate and remount an isolated tmpfs read-only. None of these
+  suites exposes host ZFS devices. The fixtures include a disabled Auto schedule.
+- `zfs` and `all` require compatible ZFS userland, `/dev/zfs`,
+  `ZFSAS_DISPOSABLE_POOL_TEST=1` and an existing, absolute
+  `ZFSAS_POOL_FIXTURE_ROOT` dedicated to disposable file vdevs.
+  **Only run these groups on the designated disposable-pool host.** Containers
+  share its ZFS kernel. Each suite mounts a unique directory at the same path
+  on host and container. The report records that path. Inspect GUIDs before
+  cleaning up failed tests. Successful runs must leave no fixture pools.
+  The standard PHP/browser image lacks ZFS userland.
 
-When updating Chromium, choose a Debian security archive timestamp that contains
-the exact versions of both chromium and chromium-common. Update the browser pin
-and archive timestamp together, rebuild, and rerun the suites. An unavailable pinned dependency must fail
-the build rather than silently select a different version. The archived test
-image digest identifies the actual environment used for a release.
+The deterministic suites exercise coordinator restart, cancellation and replay,
+10,000-task admission, a 30,000-task daemon under a 128 MiB limit with slow
+status readers, and Chromium submissions through PHP at 550 and 1,100 rows.
+Migration cases include real rsync with simulated Docker and ZFS commands.
+The boot fixture exercises the installed event hook, cron refresh failure,
+the actual recovery delay and both directions of package lock contention.
+It stops before storage access and checks that cron children release the locks.
+SSH fixtures use real OpenSSH and simulated storage. See
+[host acceptance](../docs/host-acceptance.md) for real storage, Unraid, external
+WebGUI and measured soak requirements.
 
-The unit group includes a 10,000-task journal regression: duplicate admission,
-completion, journal reload, final-page projection and cancellation preserving
-completed work. It enforces a 30-second/512-MiB PHP budget and reports actual time
-and peak allocation. Browser selection and replication inventory also exercise
-10,000 entries. These deterministic checks do not replace real-pool scale or the
-48-hour host soak.
+When changing Chromium, choose a Debian security archive timestamp containing
+the exact browser and chromium-common versions. Change both pins together and
+rebuild. Missing pinned dependencies must fail the build. Keep the immutable
+image ID alongside release evidence.

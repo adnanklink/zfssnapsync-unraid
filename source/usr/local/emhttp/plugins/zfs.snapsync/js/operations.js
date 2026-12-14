@@ -128,7 +128,7 @@
     if (metadata.dataset.operation===op.id && metadata.dataset.resolved===String(!!op.failureResolved) && content.contains(document.activeElement)) return;
     metadata.dataset.resolved=String(!!op.failureResolved);
     const reviewInSummary = Boolean(op.problem && op.actions.includes('review_recovery'));
-    const diagnostics = op.problem?.diagnosticAvailable
+    const diagnostics = op.problem?.diagnosticAvailable && op.problem.diagnostic
       ? '<details data-section="error"><summary>Recorded ZFS error</summary><pre>'+escape(op.problem.diagnostic)+'</pre></details>' : '';
     const notice = op.failureResolved
       ? '<section class="ui-notice"><h3>Resolved by recovery</h3>'+
@@ -139,7 +139,7 @@
       : '<p class="ui-notice">'+escape(label(op))+((active(op) || op.state==='failed') && op.message?' · '+escape(op.message):'')+'</p>';
     const progress=Number.isFinite(op.progress)
       ? '<label>Reported progress<progress max="100" value="'+Math.max(0,Math.min(100,op.progress))+'"></progress>'+escape(op.progress)+'%</label>' : '';
-    const recovery=op.recoveryRequired && !reviewInSummary ? '<p>Recovery requires review before another transfer.</p>' : '';
+    const recovery=op.type==='replication' && op.recoveryRequired && !reviewInSummary ? '<p>Recovery requires review before another transfer.</p>' : '';
     const fields=entries.filter(([,value])=>value).map(([key,value])=>'<dt>'+escape(key)+'</dt><dd>'+escape(value)+'</dd>').join('');
     const technical='<details data-technical data-section="technical"><summary>Technical details</summary><dl>'+fields+'</dl>'+diagnostics+
       '<a href="'+escape(ZfsasUI.workflowUrl(op.url))+'">Open workflow →</a></details>';
@@ -221,10 +221,17 @@
     else $('operation-tab-summary').focus();
     $('operation-detail').scrollTop=0;
   }
+  function cancelMessage(op) {
+    if(op.sourceCleanupOf)return 'Cancel the remaining source cleanup? Replication has completed. Snapshots already deleted cannot be restored.';
+    if(op.type==='retirement')return 'Cancel this retirement operation? Automation will stay stopped. Snapshots already deleted cannot be restored.';
+    if(op.type==='batch')return 'Cancel this batch and its pending operations? Completed results will remain available.';
+    if(op.type==='replication' && op.manual && !op.scheduleId)return 'Cancel this manual replication run? Completed receiver snapshots will be preserved.';
+    return 'Cancel this whole run? Its schedule will remain paused until Resume.';
+  }
   async function perform(op,action) {
     if(busy)return;
     if(action==='review_recovery'){ZfsasRecovery.open(op.nativeId,op.scheduleId);return;}
-    if(action==='cancel' && !window.confirm(op.sourceCleanupOf?'Cancel the remaining source cleanup? Replication has completed; snapshots already deleted cannot be restored.':op.manual && op.type==='replication'?'Cancel this manual replication run? Completed receiver snapshots will be preserved.':op.type==='batch'?'Cancel this batch and its pending operations? Completed results will remain available.':'Cancel this whole run? Its schedule will remain paused until Resume.'))return;
+    if(action==='cancel' && !window.confirm(cancelMessage(op)))return;
     if(action==='retry' && op.coordinator===true && !window.confirm('Retry this captured snapshot and destination? Any interrupted receive will be validated before resuming.'))return;
     if(action==='clear_failed' && op.recoveryRequired && !window.confirm('Clear this recovery record after reviewing the preserved snapshots? Clearing releases its cleanup protection; it does not verify or remove those snapshots.'))return;
     busy=true; $('operation-actions').querySelectorAll('button').forEach(button=>button.disabled=true);

@@ -1,4 +1,6 @@
 <?php
+require_once __DIR__.'/config-numbers.php';
+require_once __DIR__.'/private-storage.php';
 require_once __DIR__ . "/schedule-spec.php";
 require_once __DIR__ . "/send-schedule.php";
 function zfsas_auto_defaults()
@@ -15,17 +17,105 @@ function zfsas_auto_defaults()
 function zfsas_config_lock($dir)
 {
     $root = '/tmp/zfs-snapsync-config-locks';
-    if (!is_dir($root)) { @mkdir($root, 0775, true); }
-    @chown($root, 'nobody'); @chgrp($root, 'users');
+    zfsas_private_directory($root);
     $path = $root . '/' . hash('sha256', $dir) . '.lock';
-    $lock = @fopen($path, 'c');
-    @chmod($path, 0660); @chown($path, 'nobody'); @chgrp($path, 'users');
-    return $lock;
+    return zfsas_lock_file($path);
 }
 
+// A rename is atomic for one file. A retirement must publish both files
+// before readers can consume a revision, including after power loss.
+function zfsas_sync_settings_directory(string $dir): void
+{
+    $handle=fopen($dir,'r');
+    if (!$handle) throw new RuntimeException('Cannot open settings directory.');
+    try {
+        if (!fsync($handle)) throw new RuntimeException('Cannot synchronize settings directory.');
+    } finally { fclose($handle); }
+}
+
+function zfsas_config_finish_pair(string $dir): void
+{
+    $path=$dir.'/.settings-transaction.json';
+    if (!file_exists($path) && !is_link($path)) return;
+    zfsas_storage_path($dir);
+    zfsas_trusted_file($path);
+    if (filesize($path)>16777216) throw new RuntimeException('Unsafe pending settings transaction.');
+    $doc=json_decode(file_get_contents($path),true,8,JSON_THROW_ON_ERROR);
+    if (($doc['version'] ?? null)!==1) throw new RuntimeException('Unknown settings transaction.');
+    $writes=[];
+    foreach (['zfs_snapsync.conf','zfs_send.conf'] as $name) {
+        $file=$dir.'/'.$name;
+        $row=$doc['files'][$name] ?? [];
+        $content=$row['content'] ?? null;
+        if (!is_string($content) || hash('sha256',$content)!==($row['after'] ?? '') || is_link($file)) {
+            throw new RuntimeException('Settings transaction is incomplete.');
+        }
+        zfsas_trusted_file($file);
+        $actual=hash_file('sha256',$file);
+        if ($actual===$row['after']) continue;
+        if (!$actual || $actual!==($row['before'] ?? '')) throw new RuntimeException('Settings changed outside an interrupted save. Review both files before recovery.');
+        $writes[$file]=$content;
+    }
+    foreach ($writes as $file=>$content) {
+        if (zfsas_send_write_config_atomically($file,$content)===false) throw new RuntimeException('Settings transaction interrupted. Fix flash storage and retry.');
+    }
+    zfsas_sync_settings_directory($dir);
+    if (!unlink($path)) throw new RuntimeException('Cannot finalize paired settings.');
+    zfsas_sync_settings_directory($dir);
+    clearstatcache();
+}
+
+function zfsas_config_publish_pair(string $dir,string $auto,string $send): void
+{
+    zfsas_storage_path($dir);
+    $doc=['version'=>1];
+    foreach (['zfs_snapsync.conf'=>$auto,'zfs_send.conf'=>$send] as $name=>$content) {
+        zfsas_trusted_file($dir.'/'.$name);
+        $doc['files'][$name]=['before'=>hash_file('sha256',$dir.'/'.$name),'after'=>hash('sha256',$content),'content'=>$content];
+    }
+    $data=json_encode($doc,JSON_THROW_ON_ERROR);
+    if (strlen($data)>16777216 || zfsas_send_write_config_atomically($dir.'/.settings-transaction.json',$data)===false) {
+        throw new RuntimeException('Cannot record paired settings.');
+    }
+    zfsas_sync_settings_directory($dir);
+    zfsas_config_finish_pair($dir);
+}
+
+// Missing files use first-install defaults. Existing files must be readable
+// and trusted, including the list of previously protected prefixes.
+function zfsas_settings_content(string $path): string
+{
+    if (!file_exists($path) && !is_link($path)) return '';
+    zfsas_trusted_file($path);
+    $raw=file_get_contents($path);
+    if ($raw===false || str_contains($raw,"\0")) throw new RuntimeException('Cannot read '.basename($path).'. Check flash storage.');
+    return $raw;
+}
+
+function zfsas_config_contents(string $dir): array
+{
+    if (file_exists($dir) || is_link($dir)) zfsas_storage_path($dir);
+    $auto=zfsas_settings_content($dir.'/zfs_snapsync.conf');
+    $send=zfsas_settings_content($dir.'/zfs_send.conf');
+    return ['rawAuto'=>$auto,'rawSend'=>$send,'revision'=>hash('sha256',$auto."\0".$send)];
+}
+
+// Only for comparison with an already captured revision at a worker boundary.
+// New approvals use the locked reader, which never issues a sentinel revision.
 function zfsas_config_revision($dir)
 {
-    return hash('sha256', (string) @file_get_contents($dir . '/zfs_snapsync.conf') . "\0" . (string) @file_get_contents($dir . '/zfs_send.conf'));
+    if (file_exists($dir.'/.settings-transaction.json') || is_link($dir.'/.settings-transaction.json')) return 'pending';
+    try { return zfsas_config_contents($dir)['revision']; }
+    catch (RuntimeException $error) { return 'unavailable'; }
+}
+
+// Caller holds the configuration lock and has completed any paired save.
+function zfsas_config_snapshot(string $dir): array
+{
+    $pair=zfsas_config_contents($dir);
+    return $pair+['auto'=>zfsas_send_parse_config($pair['rawAuto'],zfsas_auto_defaults()),
+        'send'=>zfsas_send_parse_config($pair['rawSend'],zfsas_send_defaults()),
+        'prefixHistory'=>zfsas_settings_content($dir.'/send-prefix-history')];
 }
 
 function zfsas_tuning_defaults($kind)
@@ -43,11 +133,11 @@ function zfsas_tuning_defaults($kind)
     return $result;
 }
 
-function zfsas_known_send_prefixes($dir)
+function zfsas_known_send_prefixes($dir, ?array $pair=null)
 {
-    $current = zfsas_send_parse_config_file($dir . '/zfs_send.conf', zfsas_send_defaults());
-    $history = @file($dir . '/send-prefix-history', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
-    $history[] = $current['SEND_SNAPSHOT_PREFIX'];
+    $pair ??= zfsas_config_read_pair($dir);
+    $history = preg_split('/\R/', $pair['prefixHistory'], -1, PREG_SPLIT_NO_EMPTY);
+    $history[] = $pair['send']['SEND_SNAPSHOT_PREFIX'];
     return array_values(array_unique(array_filter($history, function ($value) { return preg_match('/^[A-Za-z0-9._:-]+$/', $value); })));
 }
 
@@ -59,9 +149,11 @@ function zfsas_config_save($kind, $dir, array $submitted, $revision, $render, $s
     $lock = zfsas_config_lock($dir);
     if (!$lock || !flock($lock, LOCK_EX)) { $result['errors'][] = 'Unable to lock configuration.'; return $result; }
     try {
-        $auto = zfsas_send_parse_config_file($dir . '/zfs_snapsync.conf', zfsas_auto_defaults());
-        $send = zfsas_send_parse_config_file($dir . '/zfs_send.conf', zfsas_send_defaults());
-        $result['revision'] = zfsas_config_revision($dir);
+        zfsas_config_finish_pair($dir);
+        $pair=zfsas_config_snapshot($dir);
+        $auto=$pair['auto'];
+        $send=$pair['send'];
+        $result['revision']=$pair['revision'];
         if (!is_string($revision) || !hash_equals($result['revision'], $revision)) {
             $result['errors'][] = 'Settings changed or the revision is missing. Reload both configuration pages before saving.';
             return $result;
@@ -81,12 +173,14 @@ function zfsas_config_save($kind, $dir, array $submitted, $revision, $render, $s
         }
         if ($kind === 'send') {
             try {
-                $submitted['SEND_SOURCE_RETENTION']=zfsas_source_save($send,zfsas_send_parse_jobs($submitted['SEND_JOBS'] ?? ''),$submitted['__source_choices'] ?? [],$submitted['__source_tokens'] ?? [],$revision,null,null,$submitted);
-                $submitted['SEND_CLEANUP_POLICIES'] = zfsas_send_cleanup_save($submitted, zfsas_send_parse_jobs($submitted['SEND_JOBS'] ?? ''), []);
+                $jobs=zfsas_send_parse_jobs($submitted['SEND_JOBS'] ?? '');
+                zfsas_check_local_receivers($jobs,$auto);
+                $submitted['SEND_SOURCE_RETENTION']=zfsas_source_save($send,$jobs,$submitted['__source_choices'] ?? [],$submitted['__source_tokens'] ?? [],$revision,null,null,$submitted);
+                $submitted['SEND_CLEANUP_POLICIES']=zfsas_send_cleanup_save($send,$jobs,$submitted['__cleanup_choices'] ?? []);
                 $submitted['SEND_SCHEDULE_SPECS'] = zfsas_send_schedule_specs_save($send, $submitted, $submitted['__schedule_options'] ?? [], time()); }
             catch (InvalidArgumentException | JsonException | RuntimeException $error) { $result['errors'][] = $error->getMessage(); return $result; }
         }
-        $prefixes = zfsas_known_send_prefixes($dir);
+        $prefixes = zfsas_known_send_prefixes($dir,$pair);
         $prefixes[] = $sendPrefix;
         if (zfsas_send_write_config_atomically($dir . '/send-prefix-history', implode("\n", array_unique($prefixes)) . "\n") === false) {
             $result['errors'][] = 'Unable to preserve replication checkpoint prefix history.'; return $result;
@@ -120,12 +214,15 @@ function zfsas_config_read_pair($dir, $nonblocking = false)
         throw new RuntimeException('Unable to read configuration under its lock.');
     }
     try {
-        return ['auto' => zfsas_send_parse_config_file($dir . '/zfs_snapsync.conf', zfsas_auto_defaults()),
-            'send' => zfsas_send_parse_config_file($dir . '/zfs_send.conf', zfsas_send_defaults()),
-            'revision' => zfsas_config_revision($dir),
-            'rawAuto' => (string) @file_get_contents($dir . '/zfs_snapsync.conf'),
-            'rawSend' => (string) @file_get_contents($dir . '/zfs_send.conf'),
-            'prefixHistory' => (string) @file_get_contents($dir . '/send-prefix-history')];
+        if (file_exists($dir.'/.settings-transaction.json') || is_link($dir.'/.settings-transaction.json')) {
+            if (!flock($lock, LOCK_EX | ($nonblocking ? LOCK_NB : 0))) {
+                if ($nonblocking) return null;
+                throw new RuntimeException('Cannot resume paired settings.');
+            }
+            clearstatcache();
+            zfsas_config_finish_pair($dir);
+        }
+        return zfsas_config_snapshot($dir);
     } finally { flock($lock, LOCK_UN); fclose($lock); }
 }
 

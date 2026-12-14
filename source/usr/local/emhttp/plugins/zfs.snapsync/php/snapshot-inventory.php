@@ -21,7 +21,7 @@ function zfsas_sm_inventory_rows($dataset, array $lines, array $tags)
         if (!zfsas_sm_is_valid_snapshot_name($name)) { continue; }
         $complete = count($p) >= 8;
         foreach ([1, 2, 3, 4, 5, 6] as $index) { $complete = $complete && isset($p[$index]) && ctype_digit($p[$index]); }
-        $holdTags = $tags[$p[0]] ?? [];
+        $holdTags = array_values(array_unique($tags[$p[0]] ?? []));
         $complete = $complete && (int) ($p[4] ?? 0) === count($holdTags) && ($p[7] ?? '') !== '';
         $guid = (string) ($p[5] ?? '');
         $rows[] = ['dataset' => $dataset, 'snapshot' => $p[0], 'snapshotName' => $name,
@@ -38,7 +38,42 @@ function zfsas_sm_inventory_rows($dataset, array $lines, array $tags)
     return $rows;
 }
 
-function zfsas_sm_dataset_snapshots($dataset, &$error = null, $fresh = false)
+// One property scan and bounded hold queries for both browsing and execution.
+// Missing tags leave metadata incomplete through the userrefs count check.
+function zfsas_sm_read_snapshot_metadata(string $dataset, ?string $snapshot, &$error): array
+{
+    $error = null;
+    $deadline = microtime(true) + 45;
+    $target = $snapshot === null ? '-d 1 ' . escapeshellarg($dataset) : escapeshellarg($snapshot);
+    $lines = zfsas_sm_exec_lines('timeout -k 2 40 zfs list -H -p -t snapshot -o name,creation,used,written,userrefs,guid,createtxg,clones ' . $target, $rc);
+    if ($rc !== 0) {
+        $error = in_array($rc, [124,137], true) ? 'Snapshot metadata scan timed out. The pool may be busy; wait for heavy transfers to finish and retry.' : 'Unable to read snapshot metadata.';
+        return [];
+    }
+    if ($snapshot !== null && (count($lines) !== 1 || explode("\t", $lines[0], 2)[0] !== $snapshot)) {
+        $error = 'Cannot confirm the selected snapshot name. Refresh and review before retrying.';
+        return [];
+    }
+    $held = []; $tags = [];
+    foreach ($lines as $line) {
+        $p = explode("\t", $line);
+        if ((int) ($p[4] ?? 0) > 0) { $held[] = $p[0]; }
+    }
+    foreach (array_chunk($held, 200) as $chunk) {
+        $remaining = (int) floor($deadline - microtime(true));
+        if ($remaining < 1) { $error = 'Snapshot hold inspection timed out. Retry when the pool is less busy.'; return []; }
+        $holdLines = zfsas_sm_exec_lines('timeout -k 2 ' . $remaining . ' zfs holds -H ' . implode(' ', array_map('escapeshellarg', $chunk)), $rc);
+        if ($rc !== 0) { continue; }
+        $requested = array_fill_keys($chunk, true);
+        foreach ($holdLines as $line) {
+            $p = explode("\t", $line);
+            if (isset($requested[$p[0]], $p[1]) && $p[1] !== '') { $tags[$p[0]][] = $p[1]; }
+        }
+    }
+    return zfsas_sm_inventory_rows($dataset, $lines, $tags);
+}
+
+function zfsas_sm_dataset_snapshots($dataset, &$error = null, $fresh = false, ?array $pair = null)
 {
     $error = null;
     if (!zfsas_sm_is_valid_dataset_name($dataset)) { $error = 'Invalid dataset.'; return []; }
@@ -47,30 +82,14 @@ function zfsas_sm_dataset_snapshots($dataset, &$error = null, $fresh = false)
     if (is_array($cached) && ($cached['dataset'] ?? '') === $dataset && ($cached['expires'] ?? 0) > microtime(true)) {
         $rows = $cached['rows'];
     } else {
-        // One property inventory; holds use bounded argument lists, never one process per snapshot.
-        $deadline = microtime(true) + 45;
-        $lines = zfsas_sm_exec_lines('timeout -k 2 40 zfs list -H -p -t snapshot -o name,creation,used,written,userrefs,guid,createtxg,clones -d 1 ' . escapeshellarg($dataset), $rc);
-        if ($rc !== 0) { $error = in_array($rc, [124,137], true) ? 'Snapshot metadata scan timed out. The pool may be busy; wait for heavy transfers to finish and retry.' : 'Unable to read snapshot metadata.'; return []; }
-        $held = []; $tags = [];
-        foreach ($lines as $line) {
-            $p = explode("\t", $line);
-            if ((int) ($p[4] ?? 0) > 0) { $held[] = $p[0]; }
-        }
-        foreach (array_chunk($held, 200) as $chunk) {
-            $remaining = (int) floor($deadline - microtime(true));
-            if ($remaining < 1) { $error = 'Snapshot hold inspection timed out. Retry when the pool is less busy.'; return []; }
-            $holdLines = zfsas_sm_exec_lines('timeout -k 2 ' . $remaining . ' zfs holds -H ' . implode(' ', array_map('escapeshellarg', $chunk)), $rc);
-            if ($rc !== 0) { continue; }
-            foreach ($holdLines as $line) {
-                $p = explode("\t", $line);
-                if (count($p) >= 2) { $tags[$p[0]][] = $p[1]; }
-            }
-        }
-        $rows = zfsas_sm_inventory_rows($dataset, $lines, $tags);
+        $rows = zfsas_sm_read_snapshot_metadata($dataset, null, $error);
+        if ($error) { return []; }
         zfsas_sm_write_json_file($path, ['dataset' => $dataset, 'expires' => microtime(true) + 60, 'rows' => $rows]);
     }
-    $autoPrefix = zfsas_read_auto_snapshot_prefix(zfsas_sm_plugin_config_dir());
-    $prefixes = zfsas_known_send_prefixes(zfsas_sm_plugin_config_dir());
+    try { $pair ??= zfsas_config_read_pair(zfsas_sm_plugin_config_dir()); }
+    catch (RuntimeException|JsonException $failure) { $error = 'Cannot verify snapshot protection settings. Check configuration storage.'; return []; }
+    $autoPrefix = $pair['auto']['PREFIX'];
+    $prefixes = zfsas_known_send_prefixes(zfsas_sm_plugin_config_dir(),$pair);
     $deletes = zfsas_ops_delete_snapshot_map();
     $activeTransfer = zfsas_sm_dataset_has_transfer($dataset);
     $pending = zfsas_sm_pending_snapshot_actions($dataset);
