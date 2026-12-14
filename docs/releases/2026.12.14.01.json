@@ -1,0 +1,10 @@
+{
+  "version": "2026.12.14.01",
+  "status": "experimental",
+  "hostAcceptance": "pending",
+  "releasePolicy": "Experimental main distribution with dedicated-host acceptance pending.",
+  "sourceCommit": "b3f358ae0f938d1ccda54a864eda3b60812eea9b",
+  "inputDigest": "9bb5b99c2f038f731db4ce6c15d48eb570e9e7a89dd30649edfad9e8d17b5402",
+  "packageSha256": "d13c4c7371d68e8cc3cc6ccbad324c27e1497ee4d8d6f92f2202105267098bd2",
+  "notes": "Audit fixes for migration, retention, retirement, scheduling, recovery and plugin lifecycle. Preserve pending migration data before updating. Dedicated-host acceptance and the 48-hour soak remain pending."
+}
