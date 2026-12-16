@@ -1,0 +1,10 @@
+{
+  "version": "2026.12.16.01",
+  "status": "experimental",
+  "hostAcceptance": "pending",
+  "releasePolicy": "Experimental main distribution with dedicated-host acceptance pending.",
+  "sourceCommit": "ee6c1613953923792b3f0fa18f51738314c7a922",
+  "inputDigest": "3cd8f3fec9af8aa1d04319beaad561492ae96c8231be479115c23bb2f454a3aa",
+  "packageSha256": "d6503775097b3347fcf5decd35c4831102d80ba41327acdb7c4ace969b637e9a",
+  "notes": "Automatic snapshot inventory now has a 60-second timeout, one retry on timeout and per-dataset diagnostics in Stages. Preserve pending migration data before updating. Dedicated-host acceptance and the 48-hour soak remain pending."
+}

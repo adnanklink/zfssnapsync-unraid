@@ -1,12 +1,11 @@
 <?xml version='1.0' standalone='yes'?>
-<PLUGIN name="zfs.snapsync" author="Adnan Nashawaty" version="2026.12.14.01" icon="zfs-snapsync.png" pluginURL="https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/zfs.snapsync.plg" support="https://github.com/adnanklink/zfssnapsync-unraid/issues" min="6.12.0" launch="Settings/ZFSSnapSync">Plain-English ZFS snapshot scheduling, retention cleanup, and low-space protection for Unraid.
+<PLUGIN name="zfs.snapsync" author="Adnan Nashawaty" version="2026.12.16.01" icon="zfs-snapsync.png" pluginURL="https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/zfs.snapsync.plg" support="https://github.com/adnanklink/zfssnapsync-unraid/issues" min="6.12.0" launch="Settings/ZFSSnapSync">Plain-English ZFS snapshot scheduling, retention cleanup, and low-space protection for Unraid.
   <CHANGES>
-### 2026.12.14.01 (2026-12-14)
+### 2026.12.16.01 (2026-12-16)
 - Experimental release. Use disposable data and tested independent backups. Dedicated-host testing and the 48-hour soak are pending.
 - Before updating with a pending migration, independently preserve the original, temporary copies, destination and dataset_migrator configuration directory. Boot recovery can start automatically.
-- Verify both copies, mounts and containers before removing migration originals. Show pending recovery after reboot.
-- Limit Auto cleanup to selected datasets and retirement to the reviewed snapshots. Review free-space targets, which can allow deletion inside retention windows.
-- Improve schedule handling, settings recovery, interrupted transfers and Activity on large installations.
+- Automatic snapshots now allow 60 seconds to list snapshots and retry once on timeout. Only the inventory read is retried.
+- Open Activity → Details → Stages to see which datasets were skipped during inventory and why.
   </CHANGES>
 
   <DESCRIPTION>
@@ -15,9 +14,9 @@ ZFS SnapSync adds plain-English scheduling and safe snapshot lifecycle managemen
 
   <SUPPORT>https://github.com/adnanklink/zfssnapsync-unraid/issues</SUPPORT>
 
-  <FILE Name="/boot/config/plugins/zfs.snapsync/zfs-snapsync-2026.12.14.01-noarch-1.txz" Min="6.12.0">
-    <URL>https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/zfs-snapsync-2026.12.14.01-noarch-1.txz</URL>
-    <MD5>5f3f22778aadb518bbc39fe26491d97d</MD5>
+  <FILE Name="/boot/config/plugins/zfs.snapsync/zfs-snapsync-2026.12.16.01-noarch-1.txz" Min="6.12.0">
+    <URL>https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/zfs-snapsync-2026.12.16.01-noarch-1.txz</URL>
+    <MD5>8549d94aeaadc8436ac56482351b13dc</MD5>
   </FILE>
 
   <FILE Run="/bin/bash">
@@ -36,10 +35,10 @@ install_failed() {
 trap install_failed ERR
 
 PKG_DIR="/boot/config/plugins/zfs.snapsync"
-PKG_FILE="zfs-snapsync-2026.12.14.01-noarch-1.txz"
+PKG_FILE="zfs-snapsync-2026.12.16.01-noarch-1.txz"
 PKG_PATH="${PKG_DIR}/${PKG_FILE}"
 PKG_URL="https://raw.githubusercontent.com/adnanklink/zfssnapsync-unraid/main/dist/${PKG_FILE}"
-PKG_MD5="5f3f22778aadb518bbc39fe26491d97d"
+PKG_MD5="8549d94aeaadc8436ac56482351b13dc"
 PKG_NAME="zfs-snapsync"
 
 if command -v upgradepkg >/dev/null 2>&1; then
