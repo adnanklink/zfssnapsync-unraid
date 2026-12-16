@@ -94,6 +94,15 @@ function zfsas_auto_operation_stages(array $tasks,string $runState,string $selec
         else continue;
         $state=match($task['state']){'complete'=>'completed','retry_wait'=>'retry_scheduled','launching','running','stopping'=>'running','queued','waiting'=>in_array($runState,['failed','canceled','complete'],true)?'not_reached':'waiting',default=>$task['state']};
         if($state==='completed'&&($task['result']['itemState'] ?? '')==='skipped')$state='not_required';
+        if ($stage==='policy' && !empty($task['result']['inventoryFailures'])) {
+            foreach ($task['result']['inventoryFailures'] as $index=>$failure) {
+                $message=$failure['message'];
+                if ($index===0) $message.=' '.$task['result']['message'];
+                $groups[$stage][]=['dataset'=>$failure['dataset'],'state'=>'failed','attempts'=>$failure['attempts'],
+                    'message'=>zfsas_diagnostic_text($message)];
+            }
+            continue;
+        }
         $groups[$stage][]=['dataset'=>($task['dataset'] ?? '') ?: 'Configured datasets','state'=>$state,'attempts'=>(int)($task['attemptCount'] ?? 0),'message'=>zfsas_diagnostic_text($task['result']['message'] ?? '')];
     }
     $stages=[];$page=[];$offset=max(0,$offset);
@@ -105,7 +114,7 @@ function zfsas_auto_operation_stages(array $tasks,string $runState,string $selec
             $states=array_column($items,'state');$state='not_reached';
             foreach(['failed','running','retry_scheduled','waiting','canceled','not_reached','completed','not_required'] as $candidate)if(in_array($candidate,$states,true)){$state=$candidate;break;}
             $rows[]=['dataset'=>$dataset,'state'=>$state,'attempts'=>array_sum(array_column($items,'attempts')),
-                'message'=>count($items).' recorded steps. '.zfsas_diagnostic_text(implode(' ',array_slice(array_unique(array_filter(array_column($items,'message'))),0,2)),512)];
+                'message'=>(count($items)>1?count($items).' recorded steps. ':'').zfsas_diagnostic_text(implode(' ',array_slice(array_unique(array_filter(array_column($items,'message'))),0,2)),512)];
         }
         $counts=array_count_values(array_column($rows,'state'));$state='not_reached';
         foreach(['failed','running','retry_scheduled','waiting','canceled','completed','not_required'] as $candidate)if(isset($counts[$candidate])){$state=$candidate;break;}

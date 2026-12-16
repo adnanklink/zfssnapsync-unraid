@@ -2,6 +2,17 @@
 require __DIR__.'/../../source/usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation.php';
 function check($ok,$why):void{if(!$ok)throw new RuntimeException($why);}
 function reject($fn):void{try{$fn();}catch(InvalidArgumentException $e){return;}throw new RuntimeException('Unsafe automatic mutation was accepted');}
+$calls=0;
+try {
+    zfsas_auto_inventory('tank/data',static function($args,$timeout)use(&$calls) {
+        check($args[0]==='list' && $timeout===60,'Auto inventory did not request a 60-second read');
+        $calls++;
+        throw new ZfsasReplicationCommandError('Ordinary error','',1);
+    });
+    throw new RuntimeException('Inventory read error ignored');
+} catch (ZfsasReplicationCommandError $error) {
+    check($calls===1 && $error->getCode()===1,'Non-timeout inventory error was retried');
+}
 $now=time();$auto=['PREFIX'=>'auto-','KEEP_ALL_FOR_DAYS'=>'14','KEEP_DAILY_UNTIL_DAYS'=>'30','KEEP_WEEKLY_UNTIL_DAYS'=>'183'];
 $auto['DATASETS']='tank/data:1K,tank/other:0G';
 $config=['auto'=>$auto,'send'=>['SEND_SNAPSHOT_PREFIX'=>'send-'],'prefixHistory'=>'old-send-'];

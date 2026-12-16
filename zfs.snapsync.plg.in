@@ -4,9 +4,8 @@
 ### __VERSION__ (__BUILD_DATE__)
 - Experimental release. Use disposable data and tested independent backups. Dedicated-host testing and the 48-hour soak are pending.
 - Before updating with a pending migration, independently preserve the original, temporary copies, destination and dataset_migrator configuration directory. Boot recovery can start automatically.
-- Verify both copies, mounts and containers before removing migration originals. Show pending recovery after reboot.
-- Limit Auto cleanup to selected datasets and retirement to the reviewed snapshots. Review free-space targets, which can allow deletion inside retention windows.
-- Improve schedule handling, settings recovery, interrupted transfers and Activity on large installations.
+- Automatic snapshots now allow 60 seconds to list snapshots and retry once on timeout. Only the inventory read is retried.
+- Open Activity → Details → Stages to see which datasets were skipped during inventory and why.
   </CHANGES>
 
   <DESCRIPTION>

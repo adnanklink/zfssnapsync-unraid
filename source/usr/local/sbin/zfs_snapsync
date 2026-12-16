@@ -93,6 +93,7 @@ COUNT_DELETED_WEEKLY=0
 COUNT_DELETED_SPACE=0
 COUNT_ALREADY=0
 COUNT_FAILED=0
+declare -a inventory_failures=()
 COUNT_DEFERRED=0
 COUNT_SKIPPED_HELD=0
 COUNT_SKIPPED_NON_RECLAIMABLE=0
@@ -540,7 +541,7 @@ coordinated_auto_mutation() {
     local client=/usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php
     local had_cleanup_gate="${AUTOSNAPSHOT_CLEANUP_LOCKED:-0}"
     if [[ "$reason" == space_pressure ]]; then scope="$oldest_snap_dataset"; fi
-    php "$client" capture "$action" "$snap" "$scope" "$reason" "${low_dataset:-}" "${low_dataset_threshold:-}"
+    php "$client" capture "$action" "$snap" "$scope" "$reason" "${low_dataset:-}" "${low_dataset_threshold:-}" || stop_on_inventory_error "$scope" "$?"
     if [[ "$had_cleanup_gate" == 1 ]]; then flock -u 199; AUTOSNAPSHOT_CLEANUP_LOCKED=0; fi
     AUTO_MUTATION_SEQUENCE=$((AUTO_MUTATION_SEQUENCE + 1))
     if ! php "$client" submit "$AUTO_MUTATION_SEQUENCE"; then
@@ -726,7 +727,7 @@ load_dataset_snapshot_inventory() {
 	local lines=""
 	[[ -z "${DATASET_SNAPSHOT_METADATA_LOADED[$dataset]:-}" ]] || return 0
 	inventory="$(php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php inventory \
-		"$dataset" "$PREFIX" "$KEEP_ALL_FOR_DAYS" "$KEEP_DAILY_UNTIL_DAYS" "$KEEP_WEEKLY_UNTIL_DAYS" "$NOW_EPOCH")" || return 1
+		"$dataset" "$PREFIX" "$KEEP_ALL_FOR_DAYS" "$KEEP_DAILY_UNTIL_DAYS" "$KEEP_WEEKLY_UNTIL_DAYS" "$NOW_EPOCH")" || return $?
 	while IFS=$'\t' read -r snap created used written holds clones decision; do
 		[[ -n "$snap" ]] || continue
 		[[ "$snap" == "$dataset@$PREFIX"* && -n "$decision" ]] || return 1
@@ -752,7 +753,7 @@ refresh_dataset_cleanup_candidate() {
 	local chain_start="" chain_start_epoch="" chain_start_used=0 found_snapshots=0
 	local selected_snap="" selected_epoch="" selected_used=0
 
-	load_dataset_snapshot_inventory "$dataset"
+	load_dataset_snapshot_inventory "$dataset" || stop_on_inventory_error "$dataset" "$?"
 	inventory="${LOW_SPACE_DATASET_SNAPSHOT_LINES[$dataset]}"
 
 	while IFS=$'\t' read -r snap_name snap_created; do
@@ -815,7 +816,7 @@ ensure_dataset_cleanup_candidate() {
 	local count_skips="${2:-1}"
 	local generation refreshed_generation
 
-	load_dataset_snapshot_inventory "$dataset"
+	load_dataset_snapshot_inventory "$dataset" || stop_on_inventory_error "$dataset" "$?"
 	generation="${LOW_SPACE_DATASET_GENERATION[$dataset]:-0}"
 	refreshed_generation="${LOW_SPACE_DATASET_REFRESH_GENERATION[$dataset]:--1}"
 
@@ -1467,13 +1468,29 @@ time_clean_dataset() {
 	done <<<"${LOW_SPACE_DATASET_SNAPSHOT_LINES_DESC[$ds]}"
 }
 
+record_inventory_failure() {
+	COUNT_FAILED=$((COUNT_FAILED + 1))
+	# Keep diagnostics within the coordinator's 64 KiB result limit.
+	if ((COUNT_FAILED <= 100)); then inventory_failures+=("$1" "$2"); fi
+}
+
+# A failed recheck invalidates the active plan. Report the timeout before
+# stopping, without submitting a mutation or advancing to another dataset.
+stop_on_inventory_error() {
+	if [[ "$2" == 124 ]]; then
+		record_inventory_failure "$1" timeout
+		finish_coverage
+	fi
+	die "Automatic snapshot preparation failed for $1."
+}
+
 finish_coverage() {
 	local uncovered=$((COUNT_SKIPPED_MISSING_DATASETS + COUNT_FAILED + COUNT_DEFERRED))
 	assert_captured_config_current
 	if [[ "${ZFSAS_INDIVIDUAL_AUTO:-0}" == 1 ]]; then
 		php /usr/local/emhttp/plugins/zfs.snapsync/php/auto-mutation-client.php coverage \
 			"$((AUTO_MUTATION_SEQUENCE+1))" "$DRY_RUN" "$RUN_DATASET_COUNT" "$COUNT_CREATED" \
-			"$COUNT_ALREADY" "$COUNT_SKIPPED_MISSING_DATASETS" "$COUNT_FAILED" "$COUNT_DEFERRED"
+			"$COUNT_ALREADY" "$COUNT_SKIPPED_MISSING_DATASETS" "$COUNT_FAILED" "$COUNT_DEFERRED" "${inventory_failures[@]}"
 	fi
 	if (( !DRY_RUN && COUNT_CREATED + COUNT_ALREADY == 0 )); then
 		die "No selected dataset received a verified snapshot. Check inventory and free space."
@@ -1614,16 +1631,21 @@ for pair in "${pairs[@]}"; do
 			record_skipped_missing_dataset "$ds"
 		else
 			log "Dataset inventory unavailable for $ds."
-			COUNT_FAILED=$((COUNT_FAILED + 1))
+			record_inventory_failure "$ds" dataset
 		fi
 		continue
 	fi
-	if ! load_dataset_snapshot_inventory "$ds"; then
+	if load_dataset_snapshot_inventory "$ds"; then
+		active_pairs+=("$pair")
+	else
+		status=$?
 		log "Snapshot inventory unavailable for $ds."
-		COUNT_FAILED=$((COUNT_FAILED + 1))
-		continue
+		if ((status == 124)); then
+			record_inventory_failure "$ds" timeout
+		else
+			record_inventory_failure "$ds" snapshot
+		fi
 	fi
-	active_pairs+=("$pair")
 done
 pairs=("${active_pairs[@]}")
 RUN_ACTIVE_DATASET_COUNT="${#pairs[@]}"

@@ -2,7 +2,7 @@
 
 ## Current status, 14 December 2026
 
-**Host qualification is pending.** The [published package record](releases/2026.12.14.01.json)
+**Host qualification is pending.** The [published package record](releases/2026.12.16.01.json)
 is experimental and includes the [audit remediation](../AUDIT_REMEDIATION.md).
 Read the [operator warning](../README.md) before updating.
 

@@ -1,7 +1,7 @@
 # Candidate host acceptance
 
 **Pending.** Use the exact new candidate package on dedicated test machines
-with disposable datasets. The experimental build 2026.12.14.01 includes the
+with disposable datasets. The experimental build 2026.12.16.01 includes the
 [audit fixes](../AUDIT_REMEDIATION.md). Main may publish explicitly labeled
 experimental builds before qualification finishes. Production readiness
 requires every gate below.

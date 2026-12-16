@@ -3,6 +3,14 @@
 This file is written for everyday users in plain English.
 It answers one question: "What changed for me?"
 
+## 2026.12.16.01 — Experimental (2026-12-16)
+
+- Automatic snapshots now allow 60 seconds to list snapshots and retry once on timeout. Creating and deleting snapshots are never retried by this change.
+- **Activity → Details → Stages** now identifies datasets skipped during inventory and explains why. If both attempts time out during the initial scan, SnapSync continues with the other datasets.
+
+Read the [data-loss warning and migration precautions](README.md) before updating.
+Use disposable data for testing. Dedicated-host acceptance and the 48-hour soak remain pending.
+
 ## 2026.12.14.01 — Experimental (2026-12-14)
 
 Read the [data-loss warning and migration precautions](README.md) before

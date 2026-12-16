@@ -38,10 +38,27 @@ function zfsas_auto_policy_candidate(array $rows,array $proposal,array $auto): b
     return false;
 }
 
+const ZFSAS_AUTO_INVENTORY_SECONDS = 60;
+
+final class ZfsasAutoInventoryTimeout extends RuntimeException {}
+
 function zfsas_auto_inventory(string $dataset,?callable $read=null): array
 {
     $read ??= [ZfsasReplicationInspection::class,'command'];
-    $text=$read(['list','-H','-p','-t','snapshot','-o','name,guid,createtxg,creation,userrefs,clones,used,written','-d','1','--',$dataset]);
+    $args=['list','-H','-p','-t','snapshot','-o','name,guid,createtxg,creation,userrefs,clones,used,written','-d','1','--',$dataset];
+    // Only repeat the read. Never replay a mutation or reuse partial output.
+    for ($attempt=1; ; $attempt++) {
+        try {
+            $text=$read($args,ZFSAS_AUTO_INVENTORY_SECONDS);
+            break;
+        } catch (ZfsasReplicationCommandError $error) {
+            if (!in_array($error->getCode(),[124,137],true)) throw $error;
+            if ($attempt===2) {
+                throw new ZfsasAutoInventoryTimeout("Snapshot inventory for $dataset timed out twice (".ZFSAS_AUTO_INVENTORY_SECONDS." seconds per attempt).",0,$error);
+            }
+            error_log("Snapshot inventory for $dataset timed out. Retrying once.");
+        }
+    }
     $rows=[];
     foreach(explode("\n",trim($text)) as $line) {
         if($line==='')continue;

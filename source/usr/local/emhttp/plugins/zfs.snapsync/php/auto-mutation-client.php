@@ -35,7 +35,20 @@ try {
         $outcome=($attempted!==$created+$already+$preview+$remaining || (!$dry && !$created && !$already) || $remaining)
             ? 'validation_failure' : 'success';
         $message=($dry?'Preview':'Protection')." — $created created, $already verified earlier, $preview planned, $missing missing, $failed inventory failures, $deferred deferred for capacity.";
-        zfsas_coordinator_worker_report('result',$sequence,['outcome'=>$outcome,'message'=>$message,
+        $inventoryFailures=[];
+        for ($i=10; $i<count($argv); $i+=2) {
+            $dataset=$argv[$i];
+            $reason=$argv[$i+1] ?? '';
+            if (!zfsas_auto_dataset_valid($dataset) || !in_array($reason,['dataset','snapshot','timeout'],true)) {
+                throw new InvalidArgumentException('Invalid Auto inventory diagnostic.');
+            }
+            $inventoryFailures[]=['dataset'=>$dataset,'attempts'=>$reason==='timeout'?2:1,'message'=>match ($reason) {
+                'timeout'=>'Snapshot inventory timed out twice ('.ZFSAS_AUTO_INVENTORY_SECONDS.' seconds per attempt).',
+                'dataset'=>'Dataset inventory unavailable. See the job log.',
+                'snapshot'=>'Snapshot inventory unavailable. See the job log.',
+            }];
+        }
+        zfsas_coordinator_worker_report('result',$sequence,['outcome'=>$outcome,'message'=>$message,'inventoryFailures'=>$inventoryFailures,
             'coverage'=>compact('attempted','created','already','missing','failed','deferred','preview')]);
         exit;
     }
@@ -93,4 +106,7 @@ try {
         if(in_array($result['state'],['failed','canceled'],true))throw new RuntimeException($result['result']['message'] ?? 'Auto mutation stopped.');
         usleep(100000);
     }
+} catch (ZfsasAutoInventoryTimeout $error) {
+    fwrite(STDERR,$error->getMessage()."\n");
+    exit(124);
 } catch(Throwable $error) {fwrite(STDERR,$error->getMessage()."\n");exit(1);}

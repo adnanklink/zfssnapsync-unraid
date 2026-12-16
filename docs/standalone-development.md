@@ -1,6 +1,6 @@
 # Standalone development status
 
-The published `main` package **2026.12.14.01** is experimental. It includes
+The published `main` package **2026.12.16.01** is experimental. It includes
 the [audit remediation](../AUDIT_REMEDIATION.md). See the [operator warning](../README.md)
 before using the install URL.
 

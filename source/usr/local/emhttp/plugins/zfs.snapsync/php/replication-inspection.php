@@ -55,9 +55,9 @@ final class ZfsasReplicationInspection
     }
 
     /** Each command is bounded and remains in the granted worker process group. */
-    public static function command(array $arguments): string
+    public static function command(array $arguments, int $timeout=15): string
     {
-        return self::boundedCommand('zfs',$arguments);
+        return self::boundedCommand('zfs',$arguments,$timeout);
     }
 
     public static function poolCommand(array $arguments): string

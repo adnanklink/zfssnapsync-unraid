@@ -4,7 +4,7 @@
 
 Manage snapshots, replicate datasets, and follow storage operations from one Unraid WebGUI. ZFS SnapSync brings scheduled snapshots, retention cleanup, local replication, snapshot browsing, and dataset migration into a shared workspace.
 
-**Published experimental release `2026.12.14.01` · Requires Unraid 6.12.0 or newer**
+**Published experimental release `2026.12.16.01` · Requires Unraid 6.12.0 or newer**
 
 > **Risk of data loss in older builds, including 2026.11.20.04.** Migration recovery can remove the original after a failed copy. Auto cleanup can delete history on unselected child datasets, and retirement can delete more snapshots than displayed. Avoid Dataset Migrator and automatic recovery, live Auto runs and retirement deletion on valuable pools. Auto runs combine creation with cleanup. Keep an independent backup and test restoring it.
 >
@@ -53,7 +53,7 @@ New installations start with no Auto Snapshot datasets selected and its schedule
 
 Activity shows native replication phases and, for new transfers, estimated stream progress, bytes sent, and sampled send speed. Percentages are estimates for the reported transfer, not an overall recursive-job completion guarantee; receiver verification still determines success. Older workers and network paths may provide fewer metrics.
 
-In **Activity**, filter by **Automatic snapshots** or **Dataset retirement** to follow those operations. For an Auto run, open **Details → Stages → Evaluate snapshot policy** to see what ran. On a failure, check the recorded diagnostic in **Details**. Use **Older entries** and **Newer entries** in the job log to move through long output. The number of entries on a page depends on their size.
+In **Activity**, filter by **Automatic snapshots** or **Dataset retirement** to follow those operations. For an Auto run, open **Details → Stages → Evaluate snapshot policy** to see what ran. SnapSync allows 60 seconds to list snapshots and retries once on timeout. If both attempts time out during the initial scan, it skips that dataset and continues with the others. The stage lists the affected datasets and reasons for up to 100 inventory failures. Check the job log for additional details. On a failure, check the recorded diagnostic in **Details**. Use **Older entries** and **Newer entries** in the job log to move through long output. The number of entries on a page depends on their size.
 
 The interface adapts to light and dark Unraid themes and smaller screens. Runtime views describe the current boot, not a permanent historical ledger.
 

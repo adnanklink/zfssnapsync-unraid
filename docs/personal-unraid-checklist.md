@@ -7,7 +7,7 @@ establish compatibility with every supported Unraid version.
 
 ## Identify the candidate before installation
 
-The `main` install URL serves [experimental version 2026.12.14.01](releases/2026.12.14.01.json)
+The `main` install URL serves [experimental version 2026.12.16.01](releases/2026.12.16.01.json)
 with the [audit fixes](../AUDIT_REMEDIATION.md). Read the [data-loss
 warning](../README.md). Do not exercise destructive operations on valuable data.
 

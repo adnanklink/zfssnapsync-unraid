@@ -33,6 +33,13 @@ if op=='list':
  if fields=='name' and target=='filesystem,volume':print('tank/data');sys.exit(0)
  if os.path.exists('/tmp/list-error') and fields=='name':sys.exit(1)
  if '-t' in a and a[a.index('-t')+1]=='snapshot':
+  if target=='tank/data' and os.path.exists('/tmp/inventory-timeouts'):
+   with open('/tmp/inventory-timeouts','r+') as f:
+    remaining=int(f.read())
+    if remaining<0:
+     f.seek(0);f.truncate();f.write('2')
+    elif remaining>0:
+     f.seek(0);f.truncate();f.write(str(remaining-1));sys.exit(124)
   for name,row in s['snapshots'].items():
    if name.startswith(target+'@') or name.startswith(target+'/'):
     print('\t'.join(name if x=='name' else row[x] for x in fields.split(',')))
@@ -119,7 +126,37 @@ try {
     $missing=$scenario('auto-inventory-failure');
     check($missing['state']==='failed' && $missing['taskStatus'][0]['result']['coverage']['failed']===1,'Inventory failure was reported as protection');
     unlink('/tmp/list-error');
+    $policyRows=static fn($run)=>rpc(['action'=>'operation_detail','runId'=>$run['id'],'stage'=>'policy'])['checklist']['page']['rows'];
+    check(str_contains($policyRows($missing)[0]['message'],'Dataset inventory unavailable'),'Lost dataset lookup error');
+    file_put_contents('/tmp/inventory-timeouts','3');
+    $before=file_get_contents('/tmp/auto-zfs.json');
+    $timeout=$scenario('auto-inventory-timeout');
+    $row=$policyRows($timeout)[0];
+    check($timeout['state']==='failed' && $timeout['coverage']['failed']===1 && $row['dataset']==='tank/data'
+        && $row['attempts']===2 && str_contains($row['message'],'timed out twice (60 seconds per attempt)')
+        && file_get_contents('/tmp/inventory-timeouts')==='1' && file_get_contents('/tmp/auto-zfs.json')===$before,
+        'Timeout retry, inventory safety or Stages detail incorrect: '.json_encode($row));
+    file_put_contents('/tmp/auto-zfs.json',json_encode($initial));
+    $retried=$scenario('auto-inventory-retry');
+    check($retried['state']==='complete' && $retried['coverage']['created']===1 && !$retried['coverage']['failed']
+        && file_get_contents('/tmp/inventory-timeouts')==='0','Successful retry did not restore protection');
+    // Allow the policy scan, then time out both reads before the deletion proposal.
+    file_put_contents('/tmp/auto-zfs.json',json_encode($initial));
+    file_put_contents('/tmp/inventory-timeouts','-1');
+    $capture=$scenario('auto-capture-timeout');
+    check($capture['state']==='failed' && $policyRows($capture)[0]['dataset']==='tank/data'
+        && str_contains($policyRows($capture)[0]['message'],'timed out twice')
+        && json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations']===[],
+        'Failed inventory recheck submitted a mutation or lost its diagnostic');
     $cfg=file_get_contents($dir.'/zfs_snapsync.conf');
+    file_put_contents($dir.'/zfs_snapsync.conf',str_replace('tank/data:0G','tank/data:0G,tank/other:0G',$cfg));
+    file_put_contents('/tmp/inventory-timeouts','2');
+    $mixed=$scenario('auto-inventory-partial');
+    $changes=json_decode(file_get_contents('/tmp/auto-zfs.json'),true)['mutations'];
+    check($mixed['state']==='failed' && $mixed['coverage']['created']===1 && $mixed['coverage']['failed']===1
+        && count($changes)===1 && str_starts_with($changes[0][1],'tank/other@')
+        && $policyRows($mixed)[0]['dataset']==='tank/data','Timeout affected unrelated dataset or lost partial coverage');
+    unlink('/tmp/inventory-timeouts');
     file_put_contents($dir.'/zfs_snapsync.conf',str_replace('tank/data:0G','tank/missing:0G',$cfg));
     $absent=$scenario('auto-absent');
     check($absent['state']==='failed' && $absent['coverage']['missing']===1 && !$absent['coverage']['failed'],'Absence requires a successful full inventory');
